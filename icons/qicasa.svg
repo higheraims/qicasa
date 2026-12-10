@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <filter id="filter-1" filterUnits="userSpaceOnUse" x="13" y="13" width="998" height="998" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceGraphic" stdDeviation="7"/></filter>
+    <linearGradient id="linear-gradient-1" x1="300" y1="40" x2="724" y2="984" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f4f4f4"/>
+      <stop offset="0.5" stop-color="#d6d6d6"/>
+      <stop offset="1" stop-color="#ececec"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-2" x1="340" y1="700" x2="340" y2="942" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5ca2f2"/>
+      <stop offset="1" stop-color="#4c8fe6"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-3" x1="850" y1="355" x2="850" y2="855" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#cc88ea"/>
+      <stop offset="1" stop-color="#b87be4"/>
+    </linearGradient>
+    <radialGradient id="radial-gradient-1" cx="512" cy="512" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="0.9" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="0.97" stop-color="#000000" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.45"/>
+    </radialGradient>
+  </defs>
+  <title>qicasa</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <g filter="url(#filter-1)">
+      <circle id="glow" cx="512" cy="512" r="476" fill="#ffffff" opacity="0.7"/>
+    </g>
+    <path id="ring" d="M512 34 C682.773 34 840.574 125.106 925.96 273 C1011.347 420.894 1011.347 603.106 925.96 751 C840.574 898.894 682.773 990 512 990 C341.227 990 183.426 898.894 98.04 751 C12.653 603.106 12.653 420.894 98.04 273 C183.426 125.106 341.227 34 512 34 Z M512 82 C358.376 82 216.421 163.958 139.609 297 C62.797 430.042 62.797 593.958 139.609 727 C216.421 860.042 358.376 942 512 942 C665.624 942 807.579 860.042 884.391 727 C961.203 593.958 961.203 430.042 884.391 297 C807.579 163.958 665.624 82 512 82 Z" fill="url(#linear-gradient-1)" stroke="#9e9e9e" stroke-width="1.5" stroke-miterlimit="10"/>
+    <circle id="face" cx="512" cy="512" r="430" fill="#1c1c1f"/>
+    <path id="green" d="M261.2 162.72 L261.2 668.24 L106.79 655.89 C42.72 475.456 105.671 274.398 261.2 162.72 Z" fill="#66d64b"/>
+    <path id="blue" d="M129.1 707.67 L559 742.06 L559 939.42 C381.478 958.941 210.369 866.7 129.1 707.67 Z" fill="url(#linear-gradient-2)"/>
+    <path id="orange" d="M313.2 287.09 L313.2 130.71 C391.961 89.648 481.506 73.984 569.53 85.87 Z" fill="#fea41e"/>
+    <path id="red" d="M633.22 99.44 L446.77 245.8 L771.5 245.8 L771.5 303.9 L905.76 339.22 C854.757 222.985 755.004 135.223 633.22 99.44 Z" fill="#fe5f58"/>
+    <path id="purple" d="M771.5 355.6 L926.14 396.28 C973.674 566.396 912.342 748.276 771.5 854.87 Z" fill="url(#linear-gradient-3)"/>
+    <path id="q" d="M612.7 296.2 L719.3 296.2 L719.3 825.6 L612.7 825.6 L612.7 626.58 C540.473 702.192 424.771 701.285 353.588 624.548 C282.405 547.811 282.405 423.989 353.588 347.252 C424.771 270.515 540.473 269.608 612.7 345.22 Z M612.7 484 C612.7 422.973 569.093 373.5 515.3 373.5 C461.507 373.5 417.9 422.973 417.9 484 C417.9 545.027 461.507 594.5 515.3 594.5 C569.093 594.5 612.7 545.027 612.7 484 Z" fill="#23cafc"/>
+    <circle id="inner_shade" data-name="inner shade" cx="512" cy="512" r="430" fill="url(#radial-gradient-1)" stroke="#0a0a0c" stroke-width="2" stroke-miterlimit="10"/>
+  </g>
+</svg>

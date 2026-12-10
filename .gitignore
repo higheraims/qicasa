@@ -1,0 +1,21 @@
+# Build artifacts
+/target/
+
+# Face models -- downloaded by scripts/fetch-models.sh,
+# embedded into the binary at build time via include_bytes!.
+core/models/*.onnx
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# GeoNames tables -- downloaded by scripts/fetch-geonames.sh,
+# compiled into the binary by build.rs. Optional; CC BY 4.0.
+core/data/*.txt
+
+# Official ONNX Runtime for Windows -- downloaded by
+# scripts/fetch-onnxruntime.sh, shipped beside qicasa.exe.
+/third_party/onnxruntime/
+
+# Windows packaging output
+/dist/

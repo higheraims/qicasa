@@ -1,0 +1,6 @@
+# For `cargo run` and `cargo test`: where faces/engine.rs finds ONNX Runtime on
+# Windows and Linux. scripts/fetch-onnxruntime.sh puts it there. Packaged
+# builds load it from beside the executable instead. An existing value in the
+# environment wins.
+[env]
+QICASA_ORT_DIR = { value = "third_party/onnxruntime", relative = true }

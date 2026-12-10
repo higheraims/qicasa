@@ -1,0 +1,80 @@
+[package]
+name = "qicasa-core"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "UI-agnostic backend for qicasa: library DB, scanner, thumbnails, edits, faces, places"
+
+[lib]
+name = "qicasa_core"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.31", features = ["bundled", "functions"] }
+sha1 = "0.10"
+kamadak-exif = "0.5"
+image = "0.25"
+fast_image_resize = { version = "4", features = ["image"] }
+walkdir = "2"
+notify = "6"
+notify-debouncer-mini = "0.4"
+uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+filetime = "0.2"
+turbojpeg = { version = "1", features = ["image"] }
+little_exif = "0.6.23"
+# XMP face regions embedded in JPEGs. Pinned to
+# the 0.37.5 line little_exif already pulls in transitively, so this adds no
+# new crate version to compile.
+quick-xml = "0.37.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "windows-native"] }
+# ONNX runtime for the face detector/embedder: about
+# 5-11x faster than tract on both models, at the cost of
+# a native library. Windows and Linux load Microsoft's official build at run
+# time (see the target sections below); elsewhere `download-binaries` fetches
+# a prebuilt static ONNX Runtime 1.28 from cdn.pyke.io at build time and links
+# it in. ort's defaults minus `copy-dylibs`: that step panics with cargo's
+# newer build-dir layout.
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "tracing", "api-27"] }
+# Umeyama similarity-transform warp for face alignment (align.rs's crop).
+imageproc = "0.25"
+# SVD for the Umeyama estimator behind face alignment.
+nalgebra = "0.33"
+# Text tool: imageproc's draw_text_mut takes an ab_glyph font;
+# same version line imageproc 0.25 depends on. The faces are Liberation
+# Sans (SIL OFL) under fonts/, embedded with include_bytes.
+ab_glyph = "0.2"
+# HEIC/HEIF decode: pure Rust, no libheif. AGPL-3.0-only OR a
+# commercial licence; qicasa is GPL-3.0 and GPLv3 s13 permits the combination
+# (see NOTICE). Needs Rust 1.89.
+heic = "0.1"
+# Move-to-trash for delete_file (api/library.rs).
+trash = "5"
+
+# sched_setscheduler / setpriority for dropping the background pools to the
+# idle scheduling class (sched.rs). Already in the lock file transitively.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# SetThreadPriority for the same job on Windows (sched.rs). Already in the lock file.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+# Windows and Linux load Microsoft's official ONNX Runtime library at run time
+# (faces/engine.rs; scripts/fetch-onnxruntime.sh): the prebuilt static build is
+# compiled for AVX2/BMI2 CPUs (Haswell, 2013) and crashes on older ones, while
+# the official build picks its fast paths at run time.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
+
+[target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["download-binaries", "tls-native"] }
+
+[dev-dependencies]
+tempfile = "3"
+# places.rs tests drive the async tile server.
+tokio = { version = "1", features = ["macros", "rt"] }

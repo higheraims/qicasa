@@ -1,0 +1,25 @@
+[workspace]
+members = ["core", "egui"]
+default-members = ["core", "egui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.2"
+# The tile User-Agent (places.rs) is built from this at compile time:
+# qicasa/<version> (<authors>). Keep a reachable contact here.
+authors = ["qicasa <qicasa@higheraims.net>"]
+license = "GPL-3.0-or-later"
+edition = "2021"
+rust-version = "1.89"
+
+# Dependencies (JPEG decode, resize, SHA-1) at full speed even in dev builds;
+# a debug-profile scan is ~30-100x slower without this.
+[profile.dev.package."*"]
+opt-level = 3
+
+# Our own crate too: edits.rs runs per-pixel loops (tone ops, tilt resample)
+# that are 4-6x slower at the default opt-level 0, which read as multi-second
+# stalls in debug builds (timing_tone_ops on a 24MP fixture: autolight 4.4s
+# dev vs 0.86s release, rotate 2.9s vs 0.69s, before this override).
+[profile.dev]
+opt-level = 2

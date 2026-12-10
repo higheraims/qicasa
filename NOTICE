@@ -1,0 +1,48 @@
+qicasa is licensed under the GNU General Public License v3.0 (see LICENSE).
+This file records third-party terms that are worth knowing about beyond the
+licences cargo already tracks.
+
+heic (HEIC / HEIF decoding)
+---------------------------
+qicasa decodes HEIC and HEIF photos with the `heic` crate
+(https://crates.io/crates/heic, by Imazen; pure Rust, no libheif).
+
+`heic` is offered under AGPL-3.0-only OR a separate commercial licence from
+Imazen. qicasa uses it under the AGPL-3.0 option. Section 13 of the GPLv3
+explicitly permits linking a GPLv3 work with an AGPLv3 work: the combined
+program stays under the GPLv3 for qicasa's own code, and the AGPL's terms
+(including its network-use source-offer clause) continue to apply to the
+`heic` portion. Anyone redistributing qicasa builds that include `heic`
+must comply with both licences; the full source of this repository is the
+corresponding source. If you need different terms for `heic`, obtain the
+commercial licence from Imazen.
+
+HEVC patents
+------------
+HEIC images are HEVC (H.265) video frames in a HEIF container. HEVC is
+covered by patents held through licensing pools (for example Access
+Advance, Via LA and Velos Media). This repository grants no patent licence
+for HEVC and makes no statement about whether decoding it needs one in your
+jurisdiction or for your distribution. If you distribute binaries of qicasa
+commercially, take your own advice about HEVC patent licensing; building
+qicasa without the `heic` dependency removes HEIC support and this concern.
+
+IJG libjpeg (arithmetic decoding)
+---------------------------------
+core/src/sfw_arith.rs, used to read Seattle FilmWorks SFW98A
+scans, contains a Rust port of the sequential arithmetic decoder in
+libjpeg-turbo's `jdarith.c`. This software is based in part on the work of
+the Independent JPEG Group. The IJG licence (see README.ijg in libjpeg-turbo)
+permits use, modification and redistribution in source or binary form
+provided this acknowledgement is kept.
+
+ONNX Runtime
+------------
+Face detection runs on ONNX Runtime (MIT licence, Microsoft). Windows and
+Linux builds ship Microsoft's official library beside the program:
+onnxruntime.dll beside qicasa.exe, with its licence and third-party notices
+in licenses\onnxruntime\; on Linux, libonnxruntime.so.1 beside the qicasa
+binary, with its licence and notices in the package's documentation folder.
+The official Windows build can send usage telemetry through Windows' event
+tracing; qicasa turns that off when it loads the library. macOS builds link a
+prebuilt ONNX Runtime into the program.

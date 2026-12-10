@@ -1,0 +1,146 @@
+# Builds the release packages (Windows zip and installer, Fedora rpms, Ubuntu deb)
+# on a v* tag and publishes them as a GitHub release. A manual run builds only and
+# keeps the files as artifacts.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RELEASE_NOTES: >-
+    Windows: zip or installer, unsigned, so SmartScreen warns on first run.
+    Linux: .rpm for Fedora 44 and 45, .deb for Ubuntu 24.04.
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 110
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Build inputs (face models, GeoNames, ONNX Runtime)
+        run: |
+          scripts/fetch-models.sh
+          scripts/fetch-geonames.sh
+          scripts/fetch-onnxruntime.sh
+          # Tests load the DLL from here; the packaged app finds it beside the exe.
+          echo "ORT_DYLIB_PATH=$(pwd -W)/third_party/onnxruntime/onnxruntime.dll" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The package script needs ISCC.exe; install Inno Setup unless the image has it.
+      - name: Inno Setup
+        run: |
+          if ! command -v ISCC.exe >/dev/null \
+             && [ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+            choco install innosetup -y --no-progress
+          fi
+
+      - name: Package
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/qicasa-*-windows-x64.zip
+            dist/qicasa-*-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: fedora-44, image: 'fedora:44', format: rpm }
+          - { name: fedora-45, image: 'fedora:45', format: rpm }
+          - { name: ubuntu-24.04, image: 'ubuntu:24.04', format: deb }
+    runs-on: ubuntu-24.04
+    # Each package is built inside the release it is for, so it links that release's glibc.
+    container: ${{ matrix.image }}
+    timeout-minutes: 110
+    steps:
+      # Before checkout: the JavaScript actions need node, and checkout wants git.
+      - name: Tooling
+        run: |
+          if command -v dnf >/dev/null; then
+            dnf install -y --setopt=install_weak_deps=False nodejs git curl unzip which \
+              gcc gcc-c++ make cmake nasm pkgconf-pkg-config dbus-devel fontconfig-devel \
+              rpm-build binutils
+          else
+            apt-get update -q
+            env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+              nodejs git curl unzip ca-certificates build-essential cmake nasm pkg-config \
+              libdbus-1-dev libfontconfig1-dev dpkg-dev binutils
+          fi
+
+      - name: Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build inputs (face models, GeoNames, ONNX Runtime)
+        run: |
+          scripts/fetch-models.sh
+          scripts/fetch-geonames.sh
+          scripts/fetch-onnxruntime.sh linux
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Package
+        run: scripts/package-linux.sh ${{ matrix.format }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.name }}
+          path: dist/qicasa*.${{ matrix.format }}
+          if-no-files-found: error
+          retention-days: 30
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l release
+          # A re-run replaces the assets of a release that already exists.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --verify-tag \
+              --title "qicasa ${TAG#v}" --notes "$RELEASE_NOTES"
+          fi

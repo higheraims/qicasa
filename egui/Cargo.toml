@@ -1,0 +1,45 @@
+[package]
+name = "qicasa"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Fast, local-first photo manager"
+publish = false
+
+[dependencies]
+qicasa-core = { path = "../core" }
+# glow, not eframe's default wgpu: wgpu 30 keeps ~600 B of CPU memory per
+# texture ever created, and a thumbnail grid churns textures.
+eframe = { version = "0.37", default-features = false, features = ["glow", "accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "x11"] }
+# eframe's default features turn on winit's defaults (Wayland client-side
+# decorations among them); a direct dependency keeps that with glow.
+winit = "0.30"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+time = { version = "0.3", features = ["formatting"] }
+serde_json = "1"
+# Core's tile function is async (it may fetch with reqwest); decode workers drive it on this runtime.
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+# Native folder picker through the XDG desktop portal (so it
+# works on Wayland and under Flatpak). Async on tokio, not async-std, so no second runtime.
+rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
+
+# `localtime_r`, for the local time zone (`time`'s own local offset refuses once threads exist).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Windows: `time`'s local offset is sound there (order.rs); named pipe for the
+# single-instance check (single.rs); a message box for startup failures (fatal.rs).
+# wgpu with Direct3D 12 only is the fallback renderer for machines whose OpenGL is
+# older than 2.0, such as virtual machines without 3D acceleration (main.rs).
+[target.'cfg(windows)'.dependencies]
+time = { version = "0.3", features = ["formatting", "local-offset"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_UI_WindowsAndMessaging"] }
+eframe = { version = "0.37", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+
+# Embeds the icon and version info into the Windows exe (build.rs). Not gated on
+# the host, so cross-compiling to Windows works; build.rs does nothing elsewhere.
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }

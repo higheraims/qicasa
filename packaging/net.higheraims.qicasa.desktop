@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=qicasa
+Comment=Browse and edit photos
+Exec=@BIN@
+Icon=net.higheraims.qicasa
+Terminal=false
+Categories=Graphics;Photography;
+StartupWMClass=net.higheraims.qicasa
