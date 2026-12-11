@@ -48,7 +48,8 @@ jobs:
           echo "ORT_DYLIB_PATH=$(pwd -W)/third_party/onnxruntime/onnxruntime.dll" >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test --workspace --locked
+        # --no-fail-fast: report every failing test binary in one run.
+        run: cargo test --workspace --locked --no-fail-fast
 
       # The package script needs ISCC.exe; install Inno Setup unless the image has it.
       - name: Inno Setup

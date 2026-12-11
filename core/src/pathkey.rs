@@ -246,18 +246,21 @@ mod tests {
 
     #[test]
     fn exact_case_path_uses_on_disk_spelling() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("Photos/Sub")).unwrap();
-        let input = dir.path().join("photos/SUB");
-        assert_eq!(exact_case_path(&input, true), dir.path().join("Photos/Sub"));
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Canonical, so a temp dir given as an 8.3 short name (RUNNER~1) is spelled the
+        // way the directory listing spells it.
+        let base = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("Photos/Sub")).unwrap();
+        let input = base.join("photos/SUB");
+        assert_eq!(exact_case_path(&input, true), base.join("Photos/Sub"));
         assert_eq!(exact_case_path(&input, false), input);
         // Missing components keep their given case.
-        let missing = dir.path().join("PHOTOS/sub/New/Dir");
-        assert_eq!(exact_case_path(&missing, true), dir.path().join("Photos/Sub/New/Dir"));
-        let gone = dir.path().join("Other/sub");
+        let missing = base.join("PHOTOS/sub/New/Dir");
+        assert_eq!(exact_case_path(&missing, true), base.join("Photos/Sub/New/Dir"));
+        let gone = base.join("Other/sub");
         assert_eq!(exact_case_path(&gone, true), gone);
-        let part = dir.path().join("Photos/SUB/New");
-        assert_eq!(exact_case_path(&part, true), dir.path().join("Photos/Sub/New"));
+        let part = base.join("Photos/SUB/New");
+        assert_eq!(exact_case_path(&part, true), base.join("Photos/Sub/New"));
     }
 
     #[test]

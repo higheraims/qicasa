@@ -4,7 +4,7 @@ default-members = ["core", "egui"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 # The tile User-Agent (places.rs) is built from this at compile time:
 # qicasa/<version> (<authors>). Keep a reachable contact here.
 authors = ["qicasa <qicasa@higheraims.net>"]
