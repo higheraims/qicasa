@@ -263,9 +263,10 @@ pub struct SectionRow {
     pub count: i64,
     /// `folders.display_name` -- the sidecar `folder.name` override, cached.
     pub display_name: Option<String>,
-    /// `COALESCE(date_override, MIN(taken_at), MIN(mtime))`, Unix ms. Every
-    /// folder with files gets a date this way; the flat view sorts and dividers
-    /// by it.
+    /// `COALESCE(folder date_override, MIN(photo date_override or taken_at))`.
+    /// Wall-clock time stored as if it were UTC, so format it without a zone
+    /// shift. `None` when nothing in the folder is dated; mtime is a true
+    /// instant and is not mixed in.
     pub date: Option<i64>,
     /// `MAX(mtime)`, Unix ms -- the "recent changes" sort.
     pub recent: Option<i64>,
@@ -1708,13 +1709,14 @@ fn db_list_files(conn: &Connection, folder_id: i64) -> rusqlite::Result<Vec<File
 }
 
 // Shared by db_list_library_sections and db_get_library_section: date is
-// the override when set, else the earliest taken_at, else the earliest
-// mtime (MIN() over SQLite ignores NULLs, so a folder with a mix of dated
-// and undated photos is dated by the ones that have EXIF dates). recent is
-// the latest mtime, for the "recent changes" flat-view sort.
+// the override when set, else the earliest photo date (MIN() ignores NULLs,
+// so a folder with a mix of dated and undated photos is dated by the dated
+// ones), else NULL. mtime is a true UTC instant while photo dates are
+// wall-clock, so it is not used as a fallback. recent is the latest mtime,
+// for the "recent changes" flat-view sort.
 const SECTION_ROW_SELECT: &str = "
 SELECT fo.id, fo.path, COUNT(f.id) c, fo.display_name,
-       COALESCE(fo.date_override, MIN(COALESCE(f.date_override, f.taken_at)), MIN(f.mtime)) AS date,
+       COALESCE(fo.date_override, MIN(COALESCE(f.date_override, f.taken_at))) AS date,
        MAX(f.mtime) AS recent, fo.description, fo.hidden
 FROM folders fo
 JOIN files f ON f.folder_id = fo.id AND (show_hidden() OR (f.hidden = 0 AND fo.hidden = 0))
@@ -3954,17 +3956,17 @@ mod tests {
 
     // ── Section date/recent/display_name ─────────────────────────
 
-    /// `date` falls back through override -> min(taken_at) -> min(mtime), and
+    /// `date` falls back through override -> min(taken_at) -> None, and
     /// `recent` is always max(mtime) regardless of which date source won.
     #[test]
-    fn section_date_falls_back_override_then_taken_at_then_mtime() {
+    fn section_date_falls_back_override_then_taken_at_then_none() {
         use crate::types::FileQuick;
 
         let dir = TempDir::new().unwrap();
         let db = open_test_db(&dir);
         let root_id = db.add_root(Path::new("/r"), None).unwrap();
 
-        // Folder with no taken_at on any file: date should be min(mtime).
+        // Folder with no taken_at on any file: undated, though recent still has mtime.
         let folder_mtime_only = db.upsert_folder(root_id, Path::new("/r/mtime-only")).unwrap();
         db.upsert_files_stat(vec![
             FileStat { folder_id: folder_mtime_only, name: "a.jpg".into(), size: 1, mtime: 5000, kind: FileKind::SupportedImage },
@@ -3972,11 +3974,11 @@ mod tests {
         ]).unwrap();
         let sections = db.list_library_sections().unwrap();
         let s = sections.iter().find(|s| s.folder_id == folder_mtime_only).unwrap();
-        assert_eq!(s.date, Some(5000));
+        assert_eq!(s.date, None);
         assert_eq!(s.recent, Some(9000));
 
         // Folder with one dated file: date should be min(taken_at), ignoring
-        // the undated file's mtime.
+        // the undated file.
         let folder_taken_at = db.upsert_folder(root_id, Path::new("/r/taken-at")).unwrap();
         let ids = db.upsert_files_stat(vec![
             FileStat { folder_id: folder_taken_at, name: "c.jpg".into(), size: 1, mtime: 1000, kind: FileKind::SupportedImage },
@@ -3989,14 +3991,14 @@ mod tests {
         }).unwrap();
         let sections = db.list_library_sections().unwrap();
         let s = sections.iter().find(|s| s.folder_id == folder_taken_at).unwrap();
-        assert_eq!(s.date, Some(2_000_000), "taken_at must win over mtime when present");
+        assert_eq!(s.date, Some(2_000_000), "the photo date is the folder date");
         assert_eq!(s.recent, Some(7000), "recent is always max(mtime)");
 
         // A date_override beats both.
         db.set_folder_meta(folder_taken_at, None, Some(42), None, false).unwrap();
         let sections = db.list_library_sections().unwrap();
         let s = sections.iter().find(|s| s.folder_id == folder_taken_at).unwrap();
-        assert_eq!(s.date, Some(42), "date_override must win over taken_at and mtime");
+        assert_eq!(s.date, Some(42), "date_override must win over taken_at");
     }
 
     /// `display_name` round-trips through `set_folder_meta`, and
@@ -4022,7 +4024,7 @@ mod tests {
         db.set_folder_meta(folder_id, None, None, None, false).unwrap();
         let section = db.get_library_section(folder_id).unwrap().unwrap();
         assert_eq!(section.display_name, None);
-        assert_eq!(section.date, Some(1000), "date falls back to mtime once the override clears");
+        assert_eq!(section.date, None, "an undated folder has no date once the override clears");
     }
 
     // ── list_files_ordered tests ──────────────────────────────────────────────

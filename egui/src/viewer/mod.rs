@@ -182,13 +182,11 @@ fn viewable(rows: Vec<FileRow>, index: usize) -> Option<(Vec<FileRow>, usize)> {
 }
 
 impl Viewer {
-    /// Open on `file_id`, with its folder's photos to move through. `None` when
-    /// the photo is not in a loaded folder.
+    /// Open on `file_id`, with the photos of its folder (or its month, in the Date view) to move
+    /// through. `None` when the photo is not loaded.
     pub fn open(ctx: &egui::Context, lib: &Library, cache_dir: &std::path::Path, file_id: i64) -> Option<Viewer> {
-        let section = lib.sections.iter().find(|s| s.files.as_ref().is_some_and(|f| f.iter().any(|r| r.id == file_id)))?;
-        let files = section.files.as_ref()?;
-        let index = files.iter().position(|f| f.id == file_id)?;
-        let (files, index) = viewable(files.clone(), index)?;
+        let (group, index) = lib.locate(file_id)?;
+        let (files, index) = viewable(lib.group_photos(group).cloned().collect(), index)?;
         Some(Viewer::with_rows(ctx, lib, cache_dir, files, index))
     }
 

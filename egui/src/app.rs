@@ -49,6 +49,7 @@ use crate::style::*;
 use crate::tags_panel::{self, TagsPanel};
 use crate::thumbs::{Requests, Textures};
 use crate::tray;
+use crate::dates::{month_title, DateOrder, GroupKey};
 use crate::uistate::{LastSelection, Store, ThumbSize};
 use crate::viewer::Viewer;
 
@@ -185,8 +186,8 @@ pub struct App {
     debug: bool,
     sidebar: Sidebar,
     /// The top section the sidebar last followed, and one waiting out `SYNC_DELAY`.
-    synced_folder: Option<i64>,
-    pending_sync: Option<(i64, Instant)>,
+    synced: Option<GroupKey>,
+    pending_sync: Option<(GroupKey, Instant)>,
     seen_order_epoch: usize,
     frame: u64,
     /// Time spent inside `ui` for the last frames (ms), a ring of `FRAME_WINDOW`.
@@ -213,6 +214,7 @@ impl App {
         // Core's switch starts off; the saved choice goes in before the first listing.
         qicasa_core::db::set_show_hidden(saved.show_hidden);
         let mut lib = Library::new(Arc::clone(&state), ctx);
+        lib.date_order = saved.date_order;
         lib.set_order(saved.folder_view, saved.flat_sort, saved.flat_sort_reverse);
         crate::viewer::restore_crop_preset(&saved.crop_preset);
         crate::viewer::restore_slideshow(saved.slideshow_interval, saved.slideshow_captions);
@@ -267,7 +269,7 @@ impl App {
             selected_key: (0, 0, 0, Vec::new()),
             debug: std::env::var_os("QICASA_EGUI_DEBUG").is_some_and(|v| !v.is_empty() && v != "0"),
             sidebar,
-            synced_folder: None,
+            synced: None,
             pending_sync: None,
             seen_order_epoch: 0,
             frame: 0,
@@ -293,13 +295,28 @@ impl App {
             self.lib.sections.iter().find(|s| qicasa_core::pathkey::strip_root(&s.row.path, &goto.path).is_some()).map(|s| s.row.folder_id)
         };
         if let Some(id) = own.or_else(below) {
-            self.grid.scroll_to_folder(id);
+            // In the Date view a folder has a place only for its photos with no date.
+            self.grid.scroll_to_group(if self.lib.by_date() { GroupKey::Undated(id) } else { GroupKey::Folder(id) });
         }
     }
 
-    fn sync_sidebar(&mut self, folder_id: i64) {
-        self.synced_folder = Some(folder_id);
+    /// The folder the folder commands act on without a row or header to go by. The Date view
+    /// highlights none, and the one last highlighted elsewhere must not be acted on unseen.
+    fn folder_highlight(&self) -> Option<&str> {
+        self.sidebar.highlighted().filter(|_| !self.lib.by_date())
+    }
+
+    fn date_highlight(&self) -> Option<GroupKey> {
+        self.sidebar.highlighted_date().filter(|_| self.lib.by_date())
+    }
+
+    fn sync_sidebar(&mut self, key: GroupKey) {
+        self.synced = Some(key);
         self.pending_sync = None;
+        let GroupKey::Folder(folder_id) = key else {
+            self.sidebar.sync_to_date(key);
+            return;
+        };
         if let Some(path) = self.lib.section_index(folder_id).map(|i| self.lib.sections[i].row.path.clone()) {
             self.sidebar.sync_to(&self.lib, &path);
         }
@@ -311,21 +328,21 @@ impl App {
         if self.page != Page::Library {
             return;
         }
-        let Some(top) = self.grid.top_folder else { return };
+        let Some(top) = self.grid.top_group else { return };
         // The first section, and the top of a new sort order, are followed at once;
         // a jump to a clicked folder is not (the clicked folder stays highlighted).
         let new_order = self.seen_order_epoch != self.lib.order_epoch;
-        if self.synced_folder.is_none() || new_order {
+        if self.synced.is_none() || new_order {
             self.seen_order_epoch = self.lib.order_epoch;
             self.sync_sidebar(top);
             return;
         }
         if self.grid.jumped {
-            self.synced_folder = Some(top);
+            self.synced = Some(top);
             self.pending_sync = None;
             return;
         }
-        if self.synced_folder == Some(top) {
+        if self.synced == Some(top) {
             self.pending_sync = None;
             return;
         }
@@ -346,7 +363,10 @@ impl App {
 
     /// One line of state for the smoke script's `log` step.
     fn summary(&self) -> String {
-        let name = |id: i64| self.lib.section_index(id).map(|i| self.lib.sections[i].row.path.clone()).unwrap_or_default();
+        let name = |key: GroupKey| match key {
+            GroupKey::Folder(id) => self.lib.section_index(id).map(|i| self.lib.sections[i].row.path.clone()).unwrap_or_default(),
+            other => format!("{other:?}"),
+        };
         let sel = self.selection_ids();
         let ratings: Vec<i64> = self.lib.files_by_id(&sel).iter().map(|f| f.rating).collect();
         let viewer = self.viewer.as_ref().map(Viewer::summary).unwrap_or_default();
@@ -375,12 +395,12 @@ impl App {
             self.holder().focus(),
             self.holder().anchor(),
             &ratings[..ratings.len().min(12)],
-            self.grid.top_folder.map(name).unwrap_or_default(),
+            self.grid.top_group.map(name).unwrap_or_default(),
             self.grid.offset(),
-            self.sidebar.highlighted(),
+            (self.folder_highlight(), self.date_highlight()),
             self.lib.view,
             self.lib.flat_sort,
-            self.lib.reverse,
+            self.lib.reversed(),
         )
     }
 
@@ -647,9 +667,19 @@ impl App {
                 restore::Target::Folder(path) => {
                     let folder_id = self.folder_id(&path);
                     // The grid follows the sidebar only after the user moves; hold it still on this folder.
-                    self.synced_folder = Some(folder_id.unwrap_or(-1));
+                    self.synced = Some(GroupKey::Folder(folder_id.unwrap_or(-1)));
                     self.sidebar.sync_to(&self.lib, &path);
                     self.go_to(Goto { path, folder_id, same: false });
+                }
+                restore::Target::Date(month) => {
+                    let key = match month {
+                        Some((year, month)) => Some(GroupKey::Month(year, month)),
+                        None => self.lib.date_groups().iter().map(|g| g.key).find(|k| matches!(k, GroupKey::Undated(_))),
+                    };
+                    if let Some(key) = key.filter(|k| self.lib.group_index(*k).is_some()) {
+                        self.sync_sidebar(key);
+                        self.grid.scroll_to_group(key);
+                    }
                 }
                 restore::Target::Album { id, name } => self.open_surface(ctx, Source::Album { id, name }),
                 restore::Target::Auto(a) => self.open_surface(ctx, Source::Auto(a)),
@@ -668,7 +698,8 @@ impl App {
     /// (search results, a place) so the last remembered page stays.
     fn last_selection(&self) -> Option<LastSelection> {
         match (self.page, &self.flat.source) {
-            (Page::Library, _) => self.sidebar.highlighted().map(|p| LastSelection::Folder(trim_key(p).to_owned())),
+            (Page::Library, _) if self.lib.by_date() => self.date_highlight().map(|k| LastSelection::Date(if let GroupKey::Month(y, m) = k { Some((y, m)) } else { None })),
+            (Page::Library, _) => self.folder_highlight().map(|p| LastSelection::Folder(trim_key(p).to_owned())),
             (Page::People, _) => Some(LastSelection::Person(self.people.sel)),
             (Page::Surface, Some(Source::Album { id, .. })) => Some(LastSelection::Album(id.clone())),
             (Page::Surface, Some(Source::Auto(a))) => Some(LastSelection::Auto(*a)),
@@ -696,12 +727,13 @@ impl App {
                 _ => false,
             },
             places_open: self.places.open,
-            folder: self.sidebar.highlighted().map(|p| folder_ctx(&self.lib, p)),
+            folder: self.folder_highlight().map(|p| folder_ctx(&self.lib, p)),
             roots: self.lib.roots.len(),
             root_list: self.lib.roots_in_order().into_iter().map(|r| RootItem { id: r.id, name: root_label(&r.path), path: r.path.clone(), online: r.online }).collect(),
             view: Some(self.lib.view),
             flat_sort: Some(self.lib.flat_sort),
-            reverse: self.lib.reverse,
+            reverse: self.lib.reversed(),
+            date_order: self.lib.date_order,
             thumb: Some(self.thumb_size),
             caption: Some(self.thumb_caption),
             show_hidden: self.lib.show_hidden,
@@ -757,7 +789,9 @@ impl App {
             Command::ShowPlaces => self.places.toggle(),
             Command::FolderView(v) => self.lib.set_order(v, self.lib.flat_sort, self.lib.reverse),
             Command::FlatSort(s) => self.lib.set_order(self.lib.view, s, self.lib.reverse),
-            Command::ReverseSort => self.lib.set_order(self.lib.view, self.lib.flat_sort, !self.lib.reverse),
+            Command::ReverseSort => self.lib.toggle_reverse(),
+            Command::DateByDay(by_day) => self.lib.set_date_order(DateOrder { by_day, ..self.lib.date_order }),
+            Command::DateOldestFirst(oldest_first) => self.lib.set_date_order(DateOrder { oldest_first, ..self.lib.date_order }),
             Command::ThumbSize(size) => {
                 self.thumb_size = size;
                 self.grid.thumb_px = size.px();
@@ -767,7 +801,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
             }
             Command::RescanFolder => {
-                let path = folder.or_else(|| self.sidebar.highlighted().map(str::to_owned));
+                let path = folder.or_else(|| self.folder_highlight().map(str::to_owned));
                 if let Some(root) = path.and_then(|p| root_of(&self.lib.roots, &p).map(|r| r.id)) {
                     self.ops.rescan(vec![root]);
                 }
@@ -861,7 +895,7 @@ impl App {
                 }
             }
             Command::ShowFolderInFileManager => {
-                if let Some(path) = folder.or_else(|| self.sidebar.highlighted().map(str::to_owned)) {
+                if let Some(path) = folder.or_else(|| self.folder_highlight().map(str::to_owned)) {
                     std::thread::spawn(move || crate::reveal::open_folder(std::path::Path::new(&path)));
                 }
             }
@@ -890,14 +924,14 @@ impl App {
             Command::HiddenPictures => self.lib.set_show_hidden(!self.lib.show_hidden),
             Command::Caption(c) => self.thumb_caption = c,
             Command::EditDescription => {
-                let id = folder.or_else(|| self.sidebar.highlighted().map(str::to_owned)).and_then(|p| self.folder_id(&p));
+                let id = folder.or_else(|| self.folder_highlight().map(str::to_owned)).and_then(|p| self.folder_id(&p));
                 if let Some(id) = id.filter(|id| self.lib.section_index(*id).is_some()) {
                     self.page = Page::Library;
                     self.grid.edit_description(&self.lib, id);
                 }
             }
             Command::FolderProperties => {
-                if let Some(path) = folder.or_else(|| self.sidebar.highlighted().map(str::to_owned)) {
+                if let Some(path) = folder.or_else(|| self.folder_highlight().map(str::to_owned)) {
                     if let Some(folder_id) = self.folder_id(&path) {
                         let rx = self.env().spawn(move |state, _| api::library::get_folder_meta(state, folder_id));
                         self.loading = Some(Loading { rx, folder_id, path });
@@ -905,13 +939,13 @@ impl App {
                 }
             }
             Command::HideFolder => {
-                let path = folder.or_else(|| self.sidebar.highlighted().map(str::to_owned));
+                let path = folder.or_else(|| self.folder_highlight().map(str::to_owned));
                 if let Some((id, hidden)) = path.and_then(|p| self.folder_id(&p).map(|id| (id, self.folder_hidden(&p)))) {
                     self.ops.submit(Job::FolderHidden { folder_id: id, hidden: !hidden });
                 }
             }
             Command::RemoveFolder => {
-                if let Some(path) = folder.or_else(|| self.sidebar.highlighted().map(str::to_owned)) {
+                if let Some(path) = folder.or_else(|| self.folder_highlight().map(str::to_owned)) {
                     let norm = trim_key(&path);
                     let root_id = self.lib.roots.iter().find(|r| trim_key(&r.path) == norm).map(|r| r.id);
                     self.dialog = Some(Dialog::RemoveFolder { root_id, path });
@@ -1269,7 +1303,8 @@ impl App {
     /// On the library page that is the highlighted folder, which follows the grid's scroll.
     fn pane_key(&self) -> String {
         match (self.page, &self.flat.source) {
-            (Page::Library, _) => format!("folder:{}", self.sidebar.highlighted().unwrap_or("")),
+            (Page::Library, _) if self.lib.by_date() => format!("date:{:?}", self.date_highlight()),
+            (Page::Library, _) => format!("folder:{}", self.folder_highlight().unwrap_or("")),
             (Page::People, _) => format!("people:{:?}", self.people.sel),
             (Page::Surface, Some(source)) => format!("surface:{}", source.summary()),
             (Page::Surface, None) => "surface:".to_owned(),
@@ -1314,6 +1349,7 @@ impl App {
         st.folder_view = self.lib.view;
         st.flat_sort = self.lib.flat_sort;
         st.flat_sort_reverse = self.lib.reverse;
+        st.date_order = self.lib.date_order;
         st.thumb_size = self.thumb_size;
         st.thumb_caption = self.thumb_caption;
         st.show_hidden = self.lib.show_hidden;
@@ -1643,8 +1679,14 @@ impl eframe::App for App {
         } else {
             let debug_line = self.debug.then(|| self.debug_line());
             let selection: Vec<&FileRow> = self.selected_rows.iter().collect();
-            let folder = if self.page == Page::Library {
-                self.sidebar.highlighted().and_then(|p| self.lib.sections.iter().find(|s| s.row.path == p).map(|s| (p, s.len())))
+            let month = match self.date_highlight() {
+                Some(key @ GroupKey::Month(year, month)) if self.page == Page::Library => self.lib.group_index(key).map(|g| (month_title(year, month), self.lib.group_len(g))),
+                _ => None,
+            };
+            let folder = if let Some((title, len)) = &month {
+                Some((title.as_str(), *len))
+            } else if self.page == Page::Library {
+                self.folder_highlight().and_then(|p| self.lib.sections.iter().find(|s| s.row.path == p).map(|s| (p, s.len())))
             } else {
                 None
             };
@@ -1749,6 +1791,20 @@ impl eframe::App for App {
                             self.page = Page::Library;
                             if !back {
                                 self.go_to(goto);
+                            }
+                        }
+                        // As for a folder: a search stays, and the month left behind is returned to as it was.
+                        Some(Action::Date { key, .. }) if self.on_search() => {
+                            self.restore = None;
+                            self.search_from = Some(Return::Library);
+                            self.grid.scroll_to_group(key);
+                        }
+                        Some(Action::Date { key, same }) => {
+                            self.restore = None;
+                            let back = self.page != Page::Library && same;
+                            self.page = Page::Library;
+                            if !back {
+                                self.grid.scroll_to_group(key);
                             }
                         }
                         Some(Action::Immich(id, name)) => {

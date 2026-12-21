@@ -27,6 +27,8 @@ quick edits, and albums.
 
 - **Browse folders as they are.** The folder tree mirrors the disk. A file
   watcher picks up changes, and thumbnails are cached for a fast grid.
+- **Browse by date.** The Date view gathers photos from every folder under the
+  day or month they were taken. Photos with no date are listed separately.
 - **Non-destructive by design.** Originals are never written. Edits, tags and
   other changes are kept in a sidecar, and any metadata already embedded in
   your files (EXIF, IPTC) is left intact. The sidecar wins where the two

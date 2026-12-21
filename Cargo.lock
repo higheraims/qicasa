@@ -3253,15 +3253,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "num_threads"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "objc-sys"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4027,11 +4018,10 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qicasa"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "image",
- "libc",
  "qicasa-core",
  "rfd",
  "serde_json",
@@ -4045,7 +4035,7 @@ dependencies = [
 
 [[package]]
 name = "qicasa-core"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "fast_image_resize",
@@ -5217,9 +5207,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18dfaaeddcb932337b5e7866ee7d0ce9b76d2fd092997146f187ec09b4558a50"
 dependencies = [
  "deranged",
- "libc",
  "num-conv",
- "num_threads",
  "powerfmt",
  "serde_core",
  "time-core",

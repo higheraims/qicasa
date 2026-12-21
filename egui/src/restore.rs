@@ -46,6 +46,8 @@ pub struct Facts {
 pub enum Target {
     /// A folder path (a folder with photos, a root, or a path that holds some).
     Folder(String),
+    /// A month of the Date view, or its photos with no date.
+    Date(Option<(i32, u8)>),
     Album { id: String, name: String },
     Auto(Auto),
     /// The tag as the list spells it.
@@ -135,6 +137,14 @@ pub fn resolve(saved: Option<&LastSelection>, f: &Facts) -> Outcome {
             match f.immich_albums.iter().find(|(i, _)| i == id) {
                 Some((id, name)) => found(Target::Immich { id: id.clone(), name: name.clone() }),
                 None => Outcome::Default,
+            }
+        }
+        // A month that has since emptied leaves the grid at the top, so there is nothing to check.
+        LastSelection::Date(month) => {
+            if f.folders_listed {
+                found(Target::Date(*month))
+            } else {
+                Outcome::Wait
             }
         }
         LastSelection::Folder(path) => {

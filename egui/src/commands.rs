@@ -13,6 +13,7 @@ use eframe::egui::{self, Key};
 
 use crate::albums::AlbumKey;
 use crate::imports::Target;
+use crate::dates::DateOrder;
 use crate::order::{FlatSort, FolderView};
 pub use crate::uistate::ThumbCaption;
 use crate::uistate::ThumbSize;
@@ -52,6 +53,10 @@ pub enum Command {
     Caption(ThumbCaption),
     FolderView(FolderView),
     FlatSort(FlatSort),
+    /// The Date view's headings: days inside each month, or months alone.
+    DateByDay(bool),
+    /// The Date view's months from the oldest, or from the newest.
+    DateOldestFirst(bool),
     ReverseSort,
     ThumbSize(ThumbSize),
     Fullscreen,
@@ -102,7 +107,7 @@ impl Command {
         use Command::*;
         match self {
             Exit | Trash | UndoRotate | RedoRotate | SelectAll | SelectStarred | InvertSelection | ClearSelection | OpenViewer | ShowPlaces
-            | FolderView(_) | FlatSort(_) | ReverseSort | ThumbSize(_) | Fullscreen | RescanFolder | ToggleStar | RotateCw | RotateCcw | ShowOnMap
+            | FolderView(_) | FlatSort(_) | DateByDay(_) | DateOldestFirst(_) | ReverseSort | ThumbSize(_) | Fullscreen | RescanFolder | ToggleStar | RotateCw | RotateCcw | ShowOnMap
             | UndoAllEdits | RescanAll | Recluster | Shortcuts | About | MoveToNewFolder | Rename | ShowInFileManager | CopyEffects | PasteEffects
             | HiddenPictures | Caption(_) | EditDescription | FolderProperties | HideFolder | ShowFolderInFileManager | RemoveFolder | SetCaption
             | AdjustDate | HidePhoto | SplitFolder | AddFolder | FolderManager | ImportPicasa(_) | ImportXmpFaces(_) | Settings | NewAlbum | ToggleTags
@@ -124,8 +129,10 @@ impl Command {
             Shortcuts, About, ThumbSize(self::ThumbSize::Small), ThumbSize(self::ThumbSize::Normal),
         ];
         v.extend([ThumbCaption::None, ThumbCaption::Filename, ThumbCaption::Caption, ThumbCaption::Tags, ThumbCaption::Resolution].map(Caption));
-        v.extend([crate::order::FolderView::Tree, crate::order::FolderView::Flat].map(Command::FolderView));
+        v.extend([crate::order::FolderView::Tree, crate::order::FolderView::Flat, crate::order::FolderView::Date].map(Command::FolderView));
         v.extend(crate::order::FlatSort::ALL.map(Command::FlatSort));
+        v.extend([true, false].map(Command::DateByDay));
+        v.extend([true, false].map(Command::DateOldestFirst));
         v
     }
 }
@@ -141,6 +148,14 @@ pub fn parse_smoke(spec: &str) -> Option<Command> {
         "AddToNewAlbum" => Command::AddToNewAlbum,
         "RemoveFromAlbum" => Command::RemoveFromAlbum,
         "SelectAll" => Command::SelectAll,
+        "TreeView" => Command::FolderView(FolderView::Tree),
+        "FlatView" => Command::FolderView(FolderView::Flat),
+        "ReverseSort" => Command::ReverseSort,
+        "GroupByDay" => Command::DateByDay(true),
+        "GroupByMonth" => Command::DateByDay(false),
+        "NewestMonths" => Command::DateOldestFirst(false),
+        "OldestMonths" => Command::DateOldestFirst(true),
+        "DateView" => Command::FolderView(FolderView::Date),
         "FolderManager" => Command::FolderManager,
         "Settings" => Command::Settings,
         "About" => Command::About,
@@ -319,7 +334,9 @@ pub struct MenuCtx {
     pub root_list: Vec<RootItem>,
     pub view: Option<FolderView>,
     pub flat_sort: Option<FlatSort>,
+    /// Reverse Sort, for the view showing.
     pub reverse: bool,
+    pub date_order: DateOrder,
     pub thumb: Option<ThumbSize>,
     pub caption: Option<ThumbCaption>,
     pub show_hidden: bool,
@@ -372,7 +389,7 @@ impl MenuCtx {
         // Grid-level items stay in place but grey while the viewer is open.
         let grid_level = matches!(
             cmd,
-            UndoRotate | RedoRotate | SelectAll | SelectStarred | InvertSelection | ClearSelection | OpenViewer | ShowPlaces | FolderView(_) | FlatSort(_)
+            UndoRotate | RedoRotate | SelectAll | SelectStarred | InvertSelection | ClearSelection | OpenViewer | ShowPlaces | FolderView(_) | FlatSort(_) | DateByDay(_) | DateOldestFirst(_)
                 | ReverseSort | ThumbSize(_) | RescanFolder | MoveToNewFolder | SplitFolder | Rename | HiddenPictures | Caption(_) | EditDescription
                 | FolderProperties | HideFolder | ShowFolderInFileManager | RemoveFolder | NewAlbum | RenameAlbum(_) | DeleteAlbum(_) | ToggleTags
         );
@@ -389,6 +406,11 @@ impl MenuCtx {
             OpenViewer if self.selection == 0 || !self.grid_page => Avail::Off(NEED_PHOTO),
             // Moving photos to a new folder belongs to the folder view alone.
             MoveToNewFolder | SplitFolder if !self.library_page => Avail::Off("Only in the folder view"),
+            DateByDay(_) | DateOldestFirst(_) if self.view != Some(crate::order::FolderView::Date) => Avail::Off("Only in the Date view"),
+            FlatSort(_) if self.view != Some(crate::order::FolderView::Flat) => Avail::Off("Only in the flat folder view"),
+            ReverseSort if self.view == Some(crate::order::FolderView::Tree) => Avail::Off("Not in the tree view"),
+            // Splitting cuts a folder in its own order, and the description box is in a folder's header.
+            SplitFolder | EditDescription if self.view == Some(crate::order::FolderView::Date) => Avail::Off("Not in the Date view"),
             Trash | ToggleStar | RotateCw | RotateCcw | SetCaption | AdjustDate | HidePhoto | ShowInFileManager | MoveToNewFolder | SplitFolder | AddToAlbum(_) | AddToNewAlbum | Export | ContactSheet => need_photo,
             Slideshow if !self.viewer_open && !self.can_slideshow => Avail::Off("No photos to show"),
             RemoveFromAlbum if self.active_album.is_none() => Avail::Off("Open an album first"),
@@ -425,6 +447,8 @@ impl MenuCtx {
             FolderView(v) => self.view == Some(v),
             FlatSort(s) => self.flat_sort == Some(s),
             ReverseSort => self.reverse,
+            DateByDay(on) => self.date_order.by_day == on,
+            DateOldestFirst(on) => self.date_order.oldest_first == on,
             ThumbSize(t) => self.thumb == Some(t),
             HiddenPictures => self.show_hidden,
             ToggleTags => self.tags_open,
@@ -697,12 +721,19 @@ pub fn menus(c: &MenuCtx) -> Vec<MenuDef> {
                     items: vec![
                         item(c, Command::FolderView(FolderView::Flat), "Flat Folder View"),
                         item(c, Command::FolderView(FolderView::Tree), "Tree View"),
+                        item(c, Command::FolderView(FolderView::Date), "Date View"),
                         Entry::Sep,
                         sort(FlatSort::Date, "Sort by Creation Date"),
                         sort(FlatSort::Recent, "Sort by Recent Changes"),
                         sort(FlatSort::Size, "Sort by Size"),
                         sort(FlatSort::Name, "Sort by Name"),
-                        item(c, Command::ReverseSort, "Reverse sort"),
+                        Entry::Sep,
+                        item(c, Command::DateByDay(true), "Group by Day"),
+                        item(c, Command::DateByDay(false), "Group by Month"),
+                        item(c, Command::DateOldestFirst(false), "Newest Months First"),
+                        item(c, Command::DateOldestFirst(true), "Oldest Months First"),
+                        Entry::Sep,
+                        item(c, Command::ReverseSort, "Reverse Sort"),
                     ],
                     off: None,
                 },

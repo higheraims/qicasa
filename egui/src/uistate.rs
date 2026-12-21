@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::albums::Auto;
+use crate::dates::DateOrder;
 use crate::order::{FlatSort, FolderView};
 use crate::people::Selection as PersonSel;
 
@@ -74,11 +75,13 @@ impl ThumbCaption {
 
 /// The page the last session ended on, so a restart
 /// lands back there. Stored under `lastSelection` in this shape:
-/// `{"kind":"folder","path":...}`, `{"kind":"album","id":...}`, `{"kind":"auto","id":"starred"}`,
+/// `{"kind":"folder","path":...}`, `{"kind":"date","year":2009,"month":3}` (no year: no date), `{"kind":"album","id":...}`, `{"kind":"auto","id":"starred"}`,
 /// `{"kind":"tag","tag":...}`, `{"kind":"person","id":7}` (or "unnamed", "suggestions", "manual").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LastSelection {
     Folder(String),
+    /// The Date view at this year and month, or at the photos with no date.
+    Date(Option<(i32, u8)>),
     Album(String),
     Auto(Auto),
     Tag(String),
@@ -95,6 +98,11 @@ impl LastSelection {
         let id_str = || id.and_then(Value::as_str).map(str::to_owned);
         match kind {
             "folder" => Some(LastSelection::Folder(v.get("path")?.as_str()?.to_owned())),
+            "date" => match (v.get("year").and_then(Value::as_i64), v.get("month").and_then(Value::as_u64)) {
+                (None, None) => Some(LastSelection::Date(None)),
+                (Some(y), Some(m @ 1..=12)) => Some(LastSelection::Date(Some((i32::try_from(y).ok()?, m as u8)))),
+                _ => None,
+            },
             "album" => id_str().map(LastSelection::Album),
             "immich" => id_str().map(LastSelection::Immich),
             "tag" => v.get("tag")?.as_str().filter(|t| !t.is_empty()).map(|t| LastSelection::Tag(t.to_owned())),
@@ -120,6 +128,8 @@ impl LastSelection {
     pub fn to_json(&self) -> Value {
         match self {
             LastSelection::Folder(p) => json!({"kind": "folder", "path": p}),
+            LastSelection::Date(Some((y, m))) => json!({"kind": "date", "year": y, "month": m}),
+            LastSelection::Date(None) => json!({"kind": "date"}),
             LastSelection::Album(id) => json!({"kind": "album", "id": id}),
             LastSelection::Immich(id) => json!({"kind": "immich", "id": id}),
             LastSelection::Tag(t) => json!({"kind": "tag", "tag": t}),
@@ -144,6 +154,7 @@ pub struct UiState {
     pub folder_view: FolderView,
     pub flat_sort: FlatSort,
     pub flat_sort_reverse: bool,
+    pub date_order: DateOrder,
     pub thumb_size: ThumbSize,
     pub thumb_caption: ThumbCaption,
     /// View > Hidden Pictures (`showHidden`).
@@ -174,6 +185,7 @@ impl Default for UiState {
             folder_view: FolderView::Tree,
             flat_sort: FlatSort::Date,
             flat_sort_reverse: false,
+            date_order: DateOrder::default(),
             thumb_size: ThumbSize::Normal,
             thumb_caption: ThumbCaption::None,
             show_hidden: false,
@@ -202,7 +214,11 @@ impl UiState {
         let mut s = UiState::default();
         let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else { return s };
         let str_of = |key: &str| map.get(key).and_then(Value::as_str);
-        s.folder_view = if str_of("folderView") == Some("flat") { FolderView::Flat } else { FolderView::Tree };
+        s.folder_view = match str_of("folderView") {
+            Some("flat") => FolderView::Flat,
+            Some("date") => FolderView::Date,
+            _ => FolderView::Tree,
+        };
         s.flat_sort = match str_of("flatSort") {
             Some("name") => FlatSort::Name,
             Some("recent") => FlatSort::Recent,
@@ -210,6 +226,9 @@ impl UiState {
             _ => FlatSort::Date,
         };
         s.flat_sort_reverse = map.get("flatSortReverse").and_then(Value::as_bool).unwrap_or(false);
+        let date = DateOrder::default();
+        let flag = |key: &str, default: bool| map.get(key).and_then(Value::as_bool).unwrap_or(default);
+        s.date_order = DateOrder { by_day: flag("dateByDay", date.by_day), oldest_first: flag("dateOldestFirst", date.oldest_first), reverse: flag("dateReverse", date.reverse) };
         s.thumb_size = if str_of("thumbSize") == Some("small") { ThumbSize::Small } else { ThumbSize::Normal };
         s.thumb_caption = ThumbCaption::from_key(str_of("thumbCaption"));
         s.show_hidden = map.get("showHidden").and_then(Value::as_bool).unwrap_or(false);
@@ -241,7 +260,11 @@ impl UiState {
 
     pub fn to_json(&self) -> String {
         let mut map = Map::new();
-        map.insert("folderView".into(), json!(if self.folder_view == FolderView::Flat { "flat" } else { "tree" }));
+        map.insert("folderView".into(), json!(match self.folder_view {
+            FolderView::Tree => "tree",
+            FolderView::Flat => "flat",
+            FolderView::Date => "date",
+        }));
         map.insert(
             "flatSort".into(),
             json!(match self.flat_sort {
@@ -252,6 +275,9 @@ impl UiState {
             }),
         );
         map.insert("flatSortReverse".into(), json!(self.flat_sort_reverse));
+        map.insert("dateByDay".into(), json!(self.date_order.by_day));
+        map.insert("dateOldestFirst".into(), json!(self.date_order.oldest_first));
+        map.insert("dateReverse".into(), json!(self.date_order.reverse));
         map.insert("thumbSize".into(), json!(if self.thumb_size == ThumbSize::Small { "small" } else { "normal" }));
         map.insert("thumbCaption".into(), json!(self.thumb_caption.key()));
         map.insert("showHidden".into(), json!(self.show_hidden));
@@ -335,6 +361,7 @@ mod tests {
         assert_eq!(d.folder_view, FolderView::Tree);
         assert_eq!(d.flat_sort, FlatSort::Date);
         assert!(!d.flat_sort_reverse);
+        assert_eq!(d.date_order, DateOrder { by_day: true, oldest_first: false, reverse: false });
         assert_eq!(d.thumb_size, ThumbSize::Normal);
         assert_eq!(d.thumb_caption, ThumbCaption::None);
         assert!(!d.show_hidden);
@@ -351,6 +378,7 @@ mod tests {
             folder_view: FolderView::Flat,
             flat_sort: FlatSort::Size,
             flat_sort_reverse: true,
+            date_order: DateOrder { by_day: false, oldest_first: true, reverse: true },
             thumb_size: ThumbSize::Small,
             thumb_caption: ThumbCaption::Tags,
             show_hidden: true,
@@ -384,6 +412,8 @@ mod tests {
     fn every_kind_of_last_selection_round_trips() {
         let all = [
             LastSelection::Folder("/p/x".into()),
+            LastSelection::Date(Some((2009, 3))),
+            LastSelection::Date(None),
             LastSelection::Album("abc".into()),
             LastSelection::Auto(Auto::Starred),
             LastSelection::Auto(Auto::Recent),

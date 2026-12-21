@@ -5,55 +5,24 @@ use std::cmp::Ordering;
 
 use qicasa_core::db::SectionRow;
 
-/// Seconds east of UTC that the machine's time zone is at `ms` (a Unix-ms timestamp); 0 if the
-/// zone cannot be read. `time`'s own local-offset call refuses once other threads exist on Unix,
-/// so `localtime_r` is used there; on Windows `time` is sound and is used instead.
-#[cfg(windows)]
-pub fn local_offset_secs(ms: i64) -> i32 {
-    let Ok(at) = time::OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)) else { return 0 };
-    time::UtcOffset::local_offset_at(at).map_or(0, |o| o.whole_seconds())
+/// A capture time as the camera clock showed it. Photo dates are stored as wall-clock
+/// time written as if it were UTC, so no zone shift is applied; shifting would move
+/// a date onto the wrong day or year.
+pub fn taken_datetime(ms: i64) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)).ok()
 }
 
-#[cfg(unix)]
-pub fn local_offset_secs(ms: i64) -> i32 {
-    let t = ms.div_euclid(1000) as libc::time_t;
-    // SAFETY: `localtime_r` writes only into the zeroed `tm` it is given.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            0
-        } else {
-            tm.tm_gmtoff as i32
-        }
-    }
+/// Calendar year of a capture time, with no zone shift.
+pub fn taken_year(ms: i64) -> Option<i32> {
+    taken_datetime(ms).map(|d| d.year())
 }
 
-/// `ms` as a date and time at a fixed offset east of UTC.
-pub fn datetime_at(ms: i64, offset_secs: i32) -> Option<time::OffsetDateTime> {
-    let offset = time::UtcOffset::from_whole_seconds(offset_secs).ok()?;
-    Some(time::OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)).ok()?.to_offset(offset))
-}
-
-/// `ms` in the machine's time zone, as a local clock shows it.
-pub fn local_datetime(ms: i64) -> Option<time::OffsetDateTime> {
-    datetime_at(ms, local_offset_secs(ms))
-}
-
-/// Calendar year of `ms` at an offset east of UTC.
-pub fn year_at(ms: i64, offset_secs: i32) -> Option<i32> {
-    datetime_at(ms, offset_secs).map(|d| d.year())
-}
-
-/// Calendar year of `ms` in the machine's time zone.
-pub fn local_year(ms: i64) -> Option<i32> {
-    year_at(ms, local_offset_secs(ms))
-}
-
-/// Tree or flat folder list.
+/// How the library page is laid out: folders as a tree or a flat list, or photos by month.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FolderView {
     Tree,
     Flat,
+    Date,
 }
 
 /// The flat list's sort choices (`FlatSort`), in the order the dropdown shows them.
@@ -103,7 +72,8 @@ impl From<FlatSort> for SectionOrder {
 /// tree has no sort to reverse, so reverse only applies to the flat list.
 pub fn effective(view: FolderView, flat: FlatSort, reverse: bool) -> (SectionOrder, bool) {
     match view {
-        FolderView::Tree => (SectionOrder::Path, false),
+        // The Date view orders photos itself (dates.rs); folder order is left for its undated groups.
+        FolderView::Tree | FolderView::Date => (SectionOrder::Path, false),
         FolderView::Flat => (flat.into(), reverse),
     }
 }
@@ -199,19 +169,17 @@ pub fn sorted_indices(sections: &[&SectionRow], order: SectionOrder, reverse: bo
 mod tests {
     use super::*;
 
-    // 2025-12-31 23:30:00 UTC and 2026-01-01 00:30:00 UTC, in Unix ms.
+    // 2025-12-31 23:30:00 and 2026-01-01 00:30:00 as stored wall-clock time, in Unix ms.
     const BEFORE_NEW_YEAR: i64 = 1_767_223_800_000;
     const AFTER_NEW_YEAR: i64 = 1_767_227_400_000;
 
     #[test]
-    fn the_year_follows_the_offset_not_utc() {
-        assert_eq!(year_at(BEFORE_NEW_YEAR, 0), Some(2025));
-        assert_eq!(year_at(AFTER_NEW_YEAR, 0), Some(2026));
-        // UTC+1: the first is already 2026.
-        assert_eq!(year_at(BEFORE_NEW_YEAR, 3600), Some(2026));
-        // UTC-1: the second is still 2025.
-        assert_eq!(year_at(AFTER_NEW_YEAR, -3600), Some(2025));
-        assert_eq!(year_at(BEFORE_NEW_YEAR, 1_000_000), None);
+    fn the_year_is_the_stored_wall_clock_year() {
+        assert_eq!(taken_year(BEFORE_NEW_YEAR), Some(2025));
+        assert_eq!(taken_year(AFTER_NEW_YEAR), Some(2026));
+        // 1969-12-31 23:59:59.500, rounded down to its own second.
+        assert_eq!(taken_year(-500), Some(1969));
+        assert_eq!(taken_datetime(-500).map(|d| d.second()), Some(59));
     }
 
     fn row(path: &str, count: i64, date: Option<i64>, recent: Option<i64>) -> SectionRow {
@@ -311,5 +279,6 @@ mod tests {
     fn view_setting_picks_the_order() {
         assert_eq!(effective(FolderView::Tree, FlatSort::Size, true), (SectionOrder::Path, false));
         assert_eq!(effective(FolderView::Flat, FlatSort::Size, true), (SectionOrder::Size, true));
+        assert_eq!(effective(FolderView::Date, FlatSort::Size, true), (SectionOrder::Path, false));
     }
 }

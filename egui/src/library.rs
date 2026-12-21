@@ -19,6 +19,7 @@ use qicasa_core::scanner::ScanEmitter;
 use qicasa_core::types::FileRow;
 use qicasa_core::AppState;
 
+use crate::dates::{self, DateGroup, DateOrder, Day, GroupKey};
 use crate::order::{self, FlatSort, FolderView};
 
 /// How long a `folder_changed` waits for more before its folder is re-listed.
@@ -55,6 +56,9 @@ pub struct AutoCounts {
     pub starred: usize,
     pub recent: usize,
 }
+
+/// How long photos arriving from the loader wait before the Date view is grouped again.
+const REGROUP_DELAY: Duration = Duration::from_millis(250);
 
 /// How long a change to a photo waits for more before the auto albums' counts are read again.
 const AUTO_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -150,6 +154,12 @@ pub struct Library {
     rx: mpsc::Receiver<Msg>,
     pub sections: Vec<Section>,
     index: HashMap<i64, usize>,
+    /// The Date view's groups; empty in the folder views, whose groups are the sections.
+    dates: Vec<DateGroup>,
+    pub date_order: DateOrder,
+    date_index: HashMap<GroupKey, usize>,
+    /// When to group again for photos that arrived since the last time.
+    regroup_due: Option<Instant>,
     /// Every folder id core listed, hidden or empty ones included. A
     /// `folder_changed` for an id not in here means a folder appeared.
     known: HashSet<i64>,
@@ -165,6 +175,8 @@ pub struct Library {
     pub structure_version: usize,
     /// Bumped when the user changes the view or sort, so the grid goes back to the top.
     pub order_epoch: usize,
+    /// Bumped when the photos turn round inside their groups, so the grid shows the same group from its start.
+    pub flip_epoch: usize,
     pub loaded_files: usize,
     /// Bumped whenever the sections or any file list changes, so the layout rebuilds.
     pub version: usize,
@@ -226,6 +238,10 @@ impl Library {
             rx,
             sections: Vec::new(),
             index: HashMap::new(),
+            dates: Vec::new(),
+            date_order: DateOrder::default(),
+            date_index: HashMap::new(),
+            regroup_due: None,
             known: HashSet::new(),
             roots: Vec::new(),
             folders: Vec::new(),
@@ -235,6 +251,7 @@ impl Library {
             show_hidden: api_show_hidden(),
             structure_version: 0,
             order_epoch: 0,
+            flip_epoch: 0,
             loaded_files: 0,
             version: 0,
             epoch: 0,
@@ -333,27 +350,143 @@ impl Library {
         let mut slots: Vec<Option<Section>> = std::mem::take(&mut self.sections).into_iter().map(Some).collect();
         self.sections = perm.into_iter().filter_map(|i| slots[i].take()).collect();
         self.index = self.sections.iter().enumerate().map(|(i, s)| (s.row.folder_id, i)).collect();
-        self.structure_version += 1;
+        self.regroup();
     }
 
-    /// Change the tree/flat view or the flat sort. The grid follows the sidebar's order.
+    /// Build the Date view's groups again, or drop them in the folder views.
+    fn regroup(&mut self) {
+        self.regroup_due = None;
+        self.dates = if self.view == FolderView::Date { dates::group(&self.sections, self.date_order) } else { Vec::new() };
+        self.index_dates();
+        self.structure_version += 1;
+        self.version += 1;
+    }
+
+    fn index_dates(&mut self) {
+        self.date_index = self.dates.iter().enumerate().map(|(i, g)| (g.key, i)).collect();
+    }
+
+    // ── Groups: what the grid shows under one header each ───────────────────
+    // The folder views have a group per section, the Date view the ones in `dates`.
+
+    pub fn by_date(&self) -> bool {
+        self.view == FolderView::Date
+    }
+
+    /// The Date view's groups, for the sidebar.
+    pub fn date_groups(&self) -> &[DateGroup] {
+        &self.dates
+    }
+
+    pub fn group_count(&self) -> usize {
+        if self.by_date() { self.dates.len() } else { self.sections.len() }
+    }
+
+    pub fn group_key(&self, group: usize) -> Option<GroupKey> {
+        if self.by_date() {
+            self.dates.get(group).map(|g| g.key)
+        } else {
+            self.sections.get(group).map(|s| GroupKey::Folder(s.row.folder_id))
+        }
+    }
+
+    pub fn group_index(&self, key: GroupKey) -> Option<usize> {
+        match key {
+            GroupKey::Folder(id) if !self.by_date() => self.section_index(id),
+            _ => self.date_index.get(&key).copied(),
+        }
+    }
+
+    /// The days to head inside the group, when the view shows them.
+    pub fn group_days(&self, group: usize) -> &[Day] {
+        let shown = self.by_date() && self.date_order.by_day;
+        self.dates.get(group).filter(|_| shown).map_or(&[], |g| &g.days)
+    }
+
+    /// How many photos the group has; for a folder still loading, how many it will have.
+    pub fn group_len(&self, group: usize) -> usize {
+        if self.by_date() { self.dates.get(group).map_or(0, |g| g.photos.len()) } else { self.sections.get(group).map_or(0, Section::len) }
+    }
+
+    /// How many photos of the group are loaded.
+    pub fn group_loaded(&self, group: usize) -> usize {
+        if self.by_date() { self.group_len(group) } else { self.sections.get(group).and_then(|s| s.files.as_ref()).map_or(0, Vec::len) }
+    }
+
+    /// The section a group's photo is in, and its index there.
+    fn group_place(&self, group: usize, at: usize) -> Option<(usize, usize)> {
+        if self.by_date() {
+            self.dates.get(group)?.photos.get(at).map(|&(s, f)| (s as usize, f as usize))
+        } else {
+            Some((group, at))
+        }
+    }
+
+    pub fn group_photo(&self, group: usize, at: usize) -> Option<&FileRow> {
+        let (s, f) = self.group_place(group, at)?;
+        self.sections.get(s)?.files.as_ref()?.get(f)
+    }
+
+    /// The folder holding a group's photo.
+    pub fn group_folder(&self, group: usize, at: usize) -> Option<i64> {
+        self.group_place(group, at).and_then(|(s, _)| self.sections.get(s)).map(|s| s.row.folder_id)
+    }
+
+    /// The group's loaded photos, in display order.
+    pub fn group_photos(&self, group: usize) -> impl Iterator<Item = &FileRow> {
+        (0..self.group_loaded(group)).filter_map(move |at| self.group_photo(group, at))
+    }
+
+    /// (group, index in the group) of the loaded photo with `id`.
+    pub fn locate(&self, id: i64) -> Option<(usize, usize)> {
+        (0..self.group_count()).find_map(|g| self.group_photos(g).position(|f| f.id == id).map(|at| (g, at)))
+    }
+
+    /// Change the view or the flat sort. The grid follows the sidebar's order.
     pub fn set_order(&mut self, view: FolderView, flat_sort: FlatSort, reverse: bool) {
-        let before = order::effective(self.view, self.flat_sort, self.reverse);
+        let before = (self.by_date(), order::effective(self.view, self.flat_sort, self.reverse));
         (self.view, self.flat_sort, self.reverse) = (view, flat_sort, reverse);
-        if order::effective(view, flat_sort, reverse) != before {
+        if (self.by_date(), order::effective(view, flat_sort, reverse)) != before {
             self.sort_sections();
             self.order_epoch += 1;
-            self.version += 1;
         } else {
             // Only the view's own setting moved (the tree ignores the flat sort); the sidebar redraws.
             self.structure_version += 1;
         }
     }
 
-    /// Every loaded file id that can be selected, in display order across sections (unsupported
+    /// Change how the Date view is laid out.
+    pub fn set_date_order(&mut self, to: DateOrder) {
+        let from = std::mem::replace(&mut self.date_order, to);
+        if to == from || !self.by_date() {
+            return;
+        }
+        if to.oldest_first != from.oldest_first {
+            self.order_epoch += 1;
+        } else if to.reverse != from.reverse {
+            self.flip_epoch += 1;
+        }
+        self.regroup();
+    }
+
+    /// Whether Reverse Sort is on for the view showing. The Date view keeps its own.
+    pub fn reversed(&self) -> bool {
+        if self.by_date() { self.date_order.reverse } else { self.reverse }
+    }
+
+    /// View > Folder View > Reverse Sort, for the view showing.
+    pub fn toggle_reverse(&mut self) {
+        if self.by_date() {
+            self.set_date_order(DateOrder { reverse: !self.date_order.reverse, ..self.date_order });
+        } else {
+            self.set_order(self.view, self.flat_sort, !self.reverse);
+        }
+    }
+
+    /// Every loaded file id that can be selected, in display order across groups (unsupported
     /// formats left out): the order a shift-click range runs over.
     pub fn selectable_order(&self) -> Vec<i64> {
-        self.sections.iter().filter_map(|s| s.files.as_ref()).flat_map(|f| f.iter().filter(|r| crate::grid::selectable(r)).map(|r| r.id)).collect()
+        (0..self.group_count()).flat_map(|g| self.group_photos(g)).filter(|r| crate::grid::selectable(r)).map(|r| r.id).collect()
     }
 
     /// The loaded rows for `ids`, in no particular order.
@@ -419,9 +552,15 @@ impl Library {
     pub fn patch_file(&mut self, id: i64, change: impl FnOnce(&mut FileRow)) {
         let Some(row) = self.sections.iter_mut().filter_map(|s| s.files.as_mut()).flat_map(|f| f.iter_mut()).find(|r| r.id == id) else { return };
         let before = (row.hash.clone(), row.edit_digest.clone(), row.thumb_state);
+        let taken = row.taken_at;
         change(row);
+        let moved = row.taken_at != taken;
         if before != (row.hash.clone(), row.edit_digest.clone(), row.thumb_state) {
             self.invalidated.push(id);
+        }
+        if moved && self.by_date() {
+            // Its position still holds, only the month is wrong; the next poll groups a whole batch once.
+            self.regroup_due = Some(Instant::now());
         }
         self.version += 1;
         self.schedule_auto();
@@ -430,11 +569,17 @@ impl Library {
     /// Drop a file that core has moved to the trash, without waiting for the
     /// `folder_changed` that follows.
     pub fn remove_file(&mut self, id: i64) {
-        for s in &mut self.sections {
+        for (si, s) in self.sections.iter_mut().enumerate() {
             let Some(files) = s.files.as_mut() else { continue };
             if let Some(at) = files.iter().position(|r| r.id == id) {
                 files.remove(at);
                 self.loaded_files -= 1;
+                if self.view == FolderView::Date {
+                    if dates::remove(&mut self.dates, si, at) {
+                        self.index_dates();
+                    }
+                    self.structure_version += 1;
+                }
                 self.version += 1;
                 return;
             }
@@ -607,10 +752,14 @@ impl Library {
         });
     }
 
-    fn set_files(&mut self, folder_id: i64, files: Vec<FileRow>) {
-        let Some(&idx) = self.index.get(&folder_id) else { return };
+    /// True when the Date view's positions into the folder no longer hold, so the groups must be
+    /// built again before anything reads them.
+    fn set_files(&mut self, folder_id: i64, files: Vec<FileRow>) -> bool {
+        let Some(&idx) = self.index.get(&folder_id) else { return false };
+        let mut stale = false;
         let s = &mut self.sections[idx];
         if let Some(old) = &s.files {
+            stale = old.len() != files.len() || old.iter().zip(&files).any(|(a, b)| (a.id, a.taken_at, &a.name) != (b.id, b.taken_at, &b.name));
             // Files that need another decode: a new hash, edit digest or thumbnail state.
             let before: HashMap<i64, (&Option<String>, &Option<String>, _)> = old.iter().map(|f| (f.id, (&f.hash, &f.edit_digest, f.thumb_state))).collect();
             for f in &files {
@@ -621,15 +770,20 @@ impl Library {
                 }
             }
             self.loaded_files -= old.len();
+        } else if self.view == FolderView::Date {
+            // Nothing points into this folder yet, so its photos can wait for more to arrive.
+            self.regroup_due.get_or_insert_with(|| Instant::now() + REGROUP_DELAY);
         }
         self.loaded_files += files.len();
         s.files = Some(files);
         self.version += 1;
+        stale
     }
 
     /// Apply everything queued since the last frame, and start the refreshes
     /// whose debounce has run out.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        let mut stale = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Sections { epoch, sections, folders, roots, took } => {
@@ -659,13 +813,15 @@ impl Library {
                     }
                     self.version += 1;
                 }
-                Msg::Files(folder_id, files) => self.set_files(folder_id, files),
+                Msg::Files(folder_id, files) => stale |= self.set_files(folder_id, files),
                 Msg::Rated { before, result } => self.finish_rating(before, result),
                 Msg::Done { epoch, took } => {
                     if epoch != self.epoch {
                         continue;
                     }
                     self.listing = false;
+                    // The last photos are in: no reason to wait for more.
+                    self.regroup_due = self.regroup_due.map(|_| Instant::now());
                     if self.load_done_in.is_none() {
                         eprintln!("[egui] {} files listed in {} ms", self.loaded_files, took.as_millis());
                         self.load_done_in = Some(took);
@@ -736,6 +892,14 @@ impl Library {
             }
         }
 
+        if self.by_date() {
+            match self.regroup_due {
+                _ if stale => self.regroup(),
+                Some(due) if Instant::now() >= due => self.regroup(),
+                Some(due) => ctx.request_repaint_after(due.saturating_duration_since(Instant::now())),
+                None => {}
+            }
+        }
         if let Some(due) = self.auto_due {
             if Instant::now() >= due {
                 self.auto_due = None;

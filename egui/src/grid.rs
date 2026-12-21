@@ -1,4 +1,5 @@
-//! The photo grid: one scroll through every folder, a header bar per folder.
+//! The photo grid: one scroll through every photo, a header bar per folder, or per month in
+//! the Date view. The library calls either one a group.
 //! A virtual layout (prefix sums plus binary search) so only visible rows cost anything.
 
 use std::sync::OnceLock;
@@ -9,7 +10,8 @@ use qicasa_core::types::{FileKind, FileRow, ThumbState};
 
 use crate::bench::Bench;
 use crate::commands::{Command, Entry, ThumbCaption};
-use crate::library::{Library, Section};
+use crate::dates::{day_title, month_title, Day, GroupKey};
+use crate::library::Library;
 use crate::selection::{click_mode, range_ids, ClickMode, Held, Selection};
 use crate::style::*;
 use crate::thumbs::{Job, Requests, Textures};
@@ -35,6 +37,8 @@ pub struct Menus<'a> {
 
 const HEADER_H: f32 = 30.0;
 const CELL_PAD: f32 = 8.0;
+/// The line of day headings over a row of photos.
+const DAY_H: f32 = 22.0;
 /// The label line a caption mode adds under each cell.
 const CAPTION_LINE: f32 = 24.0;
 
@@ -68,8 +72,11 @@ fn row_height(cell: f32, caption: ThumbCaption) -> f32 {
 
 #[derive(Clone, Copy)]
 enum Row {
-    Header { section: usize },
-    Photos { section: usize, start: usize },
+    Header { group: usize },
+    /// Headings for the days `first..end` of the group, over the photos from `start`.
+    Days { group: usize, start: usize, first: usize, end: usize },
+    /// The photos `start..start + len` of the group, from the first column.
+    Photos { group: usize, start: usize, len: usize },
 }
 
 #[derive(Default)]
@@ -79,8 +86,8 @@ pub struct Layout {
     rows: Vec<Row>,
     /// `tops[i]` is row i's y offset; one extra entry holds the total height.
     tops: Vec<f32>,
-    /// Index into `rows` of each section's header.
-    section_row: Vec<usize>,
+    /// Index into `rows` of each group's header.
+    group_row: Vec<usize>,
     pub built_in: Duration,
     cols: usize,
     /// Row height: `cell`, plus the caption line when a caption mode is on.
@@ -88,27 +95,76 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn build(sections: &[Section], cols: usize, row_h: f32) -> Layout {
+    /// `groups` is how many photos each group has and the days to head in it, if any.
+    fn build<'a>(groups: impl Iterator<Item = (usize, &'a [Day])>, cols: usize, row_h: f32) -> Layout {
         let started = Instant::now();
-        let mut rows = Vec::new();
-        let mut tops = Vec::new();
-        let mut section_row = Vec::with_capacity(sections.len());
+        let mut l = Layout { cols, row_h, ..Layout::default() };
         let mut y = 0.0;
-        for (i, s) in sections.iter().enumerate() {
-            section_row.push(rows.len());
-            rows.push(Row::Header { section: i });
-            tops.push(y);
-            y += HEADER_H;
-            let n = s.len();
-            for start in (0..n).step_by(cols) {
-                rows.push(Row::Photos { section: i, start });
-                tops.push(y);
-                y += row_h;
+        for (group, (n, days)) in groups.enumerate() {
+            l.group_row.push(l.rows.len());
+            l.push(Row::Header { group }, HEADER_H, &mut y);
+            if days.is_empty() {
+                l.push_photos(group, 0..n, &mut y);
+            }
+            let end_of = |d: usize| days.get(d + 1).map_or(n, |next| next.start);
+            let mut first = 0;
+            while first < days.len() {
+                // Days that fit side by side share a row; one too long for a row has its rows to itself.
+                let start = days[first].start;
+                let mut end = first + 1;
+                while end < days.len() && end_of(end) - start <= cols {
+                    end += 1;
+                }
+                l.push(Row::Days { group, start, first, end }, DAY_H, &mut y);
+                l.push_photos(group, start..end_of(end - 1), &mut y);
+                first = end;
             }
             y += CELL_PAD;
         }
-        tops.push(y);
-        Layout { key: (0, 0, 0), rows, tops, section_row, built_in: started.elapsed(), cols, row_h }
+        l.tops.push(y);
+        l.built_in = started.elapsed();
+        l
+    }
+
+    fn push(&mut self, row: Row, height: f32, y: &mut f32) {
+        self.rows.push(row);
+        self.tops.push(*y);
+        *y += height;
+    }
+
+    fn push_photos(&mut self, group: usize, photos: std::ops::Range<usize>, y: &mut f32) {
+        for start in photos.clone().step_by(self.cols) {
+            self.push(Row::Photos { group, start, len: self.cols.min(photos.end - start) }, self.row_h, y);
+        }
+    }
+
+    /// The row holding a group's photo; the last row of the group if it has fewer photos.
+    fn row_of(&self, group: usize, at: usize) -> Option<usize> {
+        let header = *self.group_row.get(group)?;
+        let end = self.group_row.get(group + 1).copied().unwrap_or(self.rows.len());
+        // The headings of a row start at the same photo and come before it, so the photos win.
+        let before = self.rows[header + 1..end].partition_point(|r| match r {
+            Row::Header { .. } => true,
+            Row::Days { start, .. } | Row::Photos { start, .. } => *start <= at,
+        });
+        Some(header + before)
+    }
+
+    /// The photo one row down (or up) from `at` in its group: the same column, or the end of a
+    /// shorter row. Rows of groups that fail `loaded` are passed over.
+    fn step_row(&self, group: usize, at: usize, down: bool, loaded: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
+        let here = self.row_of(group, at)?;
+        let Row::Photos { start: from, .. } = self.rows[here] else { return None };
+        let land = |row: &Row| match *row {
+            Row::Photos { group, start, len } if loaded(group) => Some((group, start + (at - from).min(len - 1))),
+            _ => None,
+        };
+        if down { self.rows[here + 1..].iter().find_map(land) } else { self.rows[..here].iter().rev().find_map(land) }
+    }
+
+    /// The row of headings directly over `row`, if it has one.
+    fn heading_of(&self, row: usize) -> Option<usize> {
+        row.checked_sub(1).filter(|&r| matches!(self.rows[r], Row::Days { .. }))
     }
 
     pub fn total(&self) -> f32 {
@@ -128,20 +184,24 @@ impl Layout {
 /// so a request made in the same frame as a relayout still lands on the right row.
 #[derive(Clone, Copy)]
 enum Jump {
-    /// Header of the section with this folder id at the top.
-    Folder(i64),
+    /// Header of this group at the top.
+    Group(GroupKey),
     Offset(f32),
-    /// Scroll just far enough to show a cell: (folder id, index in its folder).
-    Cell(i64, usize),
+    /// Scroll just far enough to show a cell: (group, index in it).
+    Cell(GroupKey, usize),
 }
 
 /// What was at the top of the viewport, to put back after the layout changes
 /// (a folder above it grew, files arrived, the thumbnail size changed).
 struct Anchor {
-    folder_id: i64,
-    /// The header row, or the photo row whose first item is `item`.
+    group: GroupKey,
+    /// The header row, or the row whose first item is `item`.
     header: bool,
+    /// That row is the day headings over the photos.
+    days: bool,
     item: usize,
+    /// That first item, when it is loaded: photos can arrive ahead of it in the Date view.
+    photo: Option<i64>,
     /// How far the viewport top is below the row's top.
     delta: f32,
 }
@@ -153,11 +213,11 @@ pub struct Grid {
     jump: Option<Jump>,
     anchor: Option<Anchor>,
     seen_order_epoch: usize,
+    seen_flip_epoch: usize,
     offset_y: f32,
-    pub current_section: usize,
-    /// Folder id of the section at the top of the viewport.
-    pub top_folder: Option<i64>,
-    /// A jump to a clicked folder was applied this frame, so the section now at the
+    /// The group at the top of the viewport.
+    pub top_group: Option<GroupKey>,
+    /// A jump to a clicked group was applied this frame, so the one now at the
     /// top is the click's doing and the sidebar keeps what the user clicked.
     pub jumped: bool,
     /// Height of the scroll area, for the benchmark.
@@ -205,9 +265,9 @@ impl Grid {
             jump: None,
             anchor: None,
             seen_order_epoch: 0,
+            seen_flip_epoch: 0,
             offset_y: 0.0,
-            current_section: 0,
-            top_folder: None,
+            top_group: None,
             jumped: false,
             height: 0.0,
             first_screen_full: None,
@@ -224,24 +284,24 @@ impl Grid {
         let Some(i) = lib.section_index(folder_id) else { return };
         let original = lib.sections[i].row.description.clone().unwrap_or_default();
         self.editing = Some(DescEdit { folder_id, draft: original.clone(), original, focused: false });
-        self.jump = Some(Jump::Folder(folder_id));
+        self.jump = Some(Jump::Group(GroupKey::Folder(folder_id)));
     }
 
     /// Select `id` alone and scroll to it if it is off screen: where the grid
     /// lands when the viewer closes on that photo.
     pub fn reveal(&mut self, lib: &Library, id: i64) {
-        let Some((si, li)) = Self::locate(lib, id) else { return };
+        let Some((g, at)) = lib.locate(id) else { return };
         self.selection.replace(id);
-        self.jump = Some(Jump::Cell(lib.sections[si].row.folder_id, li));
+        self.jump = lib.group_key(g).map(|key| Jump::Cell(key, at));
     }
 
     pub fn offset(&self) -> f32 {
         self.offset_y
     }
 
-    /// Scroll so the section for `folder_id` has its header at the top.
-    pub fn scroll_to_folder(&mut self, folder_id: i64) {
-        self.jump = Some(Jump::Folder(folder_id));
+    /// Scroll so the group has its header at the top.
+    pub fn scroll_to_group(&mut self, key: GroupKey) {
+        self.jump = Some(Jump::Group(key));
     }
 
     pub fn scroll_to_offset(&mut self, y: f32) {
@@ -294,25 +354,28 @@ impl Grid {
         toggle_star_ids(lib, &self.selection.ids());
     }
 
-    /// The photos Select All, Select Starred and Invert work on: the anchor's folder, or the
-    /// folder at the top when nothing is anchored.
-    fn scope<'a>(&self, lib: &'a Library) -> Option<&'a Vec<qicasa_core::types::FileRow>> {
-        let anchor_folder = self.selection.anchor().and_then(|a| lib.sections.iter().find(|s| s.files.as_ref().is_some_and(|f| f.iter().any(|r| r.id == a))).map(|s| s.row.folder_id));
-        let folder = anchor_folder.or(self.top_folder)?;
-        lib.section_index(folder).and_then(|i| lib.sections[i].files.as_ref())
+    /// The group Select All, Select Starred, Invert and a slideshow work on: the anchor's, or the
+    /// one at the top when nothing is anchored.
+    fn scope(&self, lib: &Library) -> Option<usize> {
+        self.selection.anchor().and_then(|a| lib.locate(a)).map(|(g, _)| g).or_else(|| lib.group_index(self.top_group?))
     }
 
-    /// The photos a slideshow from the library page plays: the folder Select All works on, in its
-    /// order, and the index it opens at (the focused photo if it is in that folder, else the first).
-    pub fn slideshow_rows(&self, lib: &Library) -> (Vec<qicasa_core::types::FileRow>, usize) {
-        let rows = self.scope(lib).cloned().unwrap_or_default();
+    /// The selectable photos of `scope` that pass `keep`.
+    fn scope_ids(&self, lib: &Library, keep: impl Fn(&FileRow) -> bool) -> Vec<i64> {
+        self.scope(lib).map(|g| lib.group_photos(g).filter(|r| selectable(r) && keep(r)).map(|r| r.id).collect()).unwrap_or_default()
+    }
+
+    /// The photos a slideshow from the library page plays: the group Select All works on, in its
+    /// order, and the index it opens at (the focused photo if it is in that group, else the first).
+    pub fn slideshow_rows(&self, lib: &Library) -> (Vec<FileRow>, usize) {
+        let rows: Vec<FileRow> = self.scope(lib).map(|g| lib.group_photos(g).cloned().collect()).unwrap_or_default();
         let start = self.selection.focus().and_then(|f| rows.iter().position(|r| r.id == f)).unwrap_or(0);
         (rows, start)
     }
 
     /// Edit > Select All.
     pub fn select_all(&mut self, lib: &Library) {
-        let ids: Vec<i64> = self.scope(lib).map(|f| f.iter().filter(|r| selectable(r)).map(|r| r.id).collect()).unwrap_or_default();
+        let ids = self.scope_ids(lib, |_| true);
         if !ids.is_empty() {
             self.selection.set_all(ids);
         }
@@ -320,7 +383,7 @@ impl Grid {
 
     /// Edit > Select Starred: the starred photos of that set; nothing starred leaves the selection alone.
     pub fn select_starred(&mut self, lib: &Library) {
-        let ids: Vec<i64> = self.scope(lib).map(|f| f.iter().filter(|r| selectable(r) && r.rating > 0).map(|r| r.id).collect()).unwrap_or_default();
+        let ids = self.scope_ids(lib, |r| r.rating > 0);
         if !ids.is_empty() {
             self.selection.set_all(ids);
         }
@@ -328,25 +391,25 @@ impl Grid {
 
     /// Edit > Invert Selection: the photos of that set that are not selected now.
     pub fn invert_selection(&mut self, lib: &Library) {
-        let Some(files) = self.scope(lib) else { return };
-        let ids: Vec<i64> = files.iter().filter(|r| selectable(r) && !self.selection.contains(r.id)).map(|r| r.id).collect();
+        if self.scope(lib).is_none() {
+            return;
+        }
+        let ids = self.scope_ids(lib, |r| !self.selection.contains(r.id));
         self.selection.set_all(ids);
     }
 
-    /// (section index, index in section) of the photo with `id`.
-    fn locate(lib: &Library, id: i64) -> Option<(usize, usize)> {
-        lib.sections.iter().enumerate().find_map(|(si, s)| s.files.as_ref()?.iter().position(|f| f.id == id).map(|li| (si, li)))
+    fn lay_out(lib: &Library, cols: usize, row_h: f32) -> Layout {
+        Layout::build((0..lib.group_count()).map(|g| (lib.group_len(g), lib.group_days(g))), cols, row_h)
     }
 
     fn navigate(&mut self, lib: &Library, nav: Nav, extend: bool) {
-        let cols = self.layout.cols.max(1);
-        let loaded = |si: usize| lib.sections[si].files.as_ref().map_or(0, Vec::len);
-        let next_with_files = |from: usize| (from + 1..lib.sections.len()).find(|&si| loaded(si) > 0);
+        let loaded = |si: usize| lib.group_loaded(si);
+        let next_with_files = |from: usize| (from + 1..lib.group_count()).find(|&si| loaded(si) > 0);
         let prev_with_files = |from: usize| (0..from).rev().find(|&si| loaded(si) > 0);
-        let first = || (0..lib.sections.len()).find(|&si| loaded(si) > 0).map(|si| (si, 0));
-        let last = || (0..lib.sections.len()).rev().find(|&si| loaded(si) > 0).map(|si| (si, loaded(si) - 1));
+        let first = || (0..lib.group_count()).find(|&si| loaded(si) > 0).map(|si| (si, 0));
+        let last = || (0..lib.group_count()).rev().find(|&si| loaded(si) > 0).map(|si| (si, loaded(si) - 1));
 
-        let here = self.selection.focus().and_then(|id| Self::locate(lib, id));
+        let here = self.selection.focus().and_then(|id| lib.locate(id));
         let target = match (here, nav) {
             (_, Nav::First) => first(),
             (_, Nav::Last) => last(),
@@ -358,36 +421,23 @@ impl Grid {
             (Some((si, li)), Nav::Left) => {
                 if li > 0 { Some((si, li - 1)) } else { prev_with_files(si).map(|p| (p, loaded(p) - 1)).or(Some((si, li))) }
             }
-            (Some((si, li)), Nav::Down) => {
-                let n = loaded(si);
-                if li + cols < n {
-                    Some((si, li + cols))
-                } else if li / cols < (n - 1) / cols {
-                    // A short last row sits below: go to its end.
-                    Some((si, n - 1))
-                } else {
-                    // Same column in the first row of the next folder, clamped to that row's length.
-                    next_with_files(si).map(|nx| (nx, (li % cols).min(loaded(nx) - 1))).or(Some((si, li)))
-                }
-            }
-            (Some((si, li)), Nav::Up) => {
-                if li >= cols {
-                    Some((si, li - cols))
-                } else {
-                    prev_with_files(si).map(|p| (p, (((loaded(p) - 1) / cols) * cols + li % cols).min(loaded(p) - 1))).or(Some((si, li)))
-                }
+            (Some((si, li)), Nav::Down | Nav::Up) => {
+                // The library may have changed since the last frame drew.
+                let fresh = (self.layout.key.2 != lib.version).then(|| Self::lay_out(lib, self.layout.cols.max(1), self.layout.row_h));
+                let layout = fresh.as_ref().unwrap_or(&self.layout);
+                layout.step_row(si, li, matches!(nav, Nav::Down), |g| loaded(g) > 0).or(Some((si, li)))
             }
         };
         let Some(mut target) = target else { return };
         // An unsupported file cannot be selected: land on the nearest photo that can, further on
         // in the direction of travel, else back the other way.
-        if !lib.sections[target.0].files.as_ref().and_then(|f| f.get(target.1)).is_some_and(selectable) {
+        if !lib.group_photo(target.0, target.1).is_some_and(selectable) {
             let forward = matches!(nav, Nav::Right | Nav::Down | Nav::First);
             let Some(found) = Self::nearest_selectable(lib, target, forward) else { return };
             target = found;
         }
         let (si, li) = target;
-        let Some(id) = lib.sections[si].files.as_ref().and_then(|f| f.get(li)).map(|f| f.id) else { return };
+        let Some(id) = lib.group_photo(si, li).map(|f| f.id) else { return };
         if extend {
             let anchor = self.selection.anchor().or(self.selection.focus());
             let ids = range_ids(&lib.selectable_order(), anchor, id);
@@ -402,13 +452,13 @@ impl Grid {
         } else {
             self.selection.replace(id);
         }
-        self.jump = Some(Jump::Cell(lib.sections[si].row.folder_id, li));
+        self.jump = lib.group_key(si).map(|key| Jump::Cell(key, li));
     }
 
     /// The selectable cell nearest `from` (a cell that is not one itself), looking `forward` in
     /// display order first and then the other way.
     fn nearest_selectable(lib: &Library, from: (usize, usize), forward: bool) -> Option<(usize, usize)> {
-        let cells: Vec<((usize, usize), bool)> = lib.sections.iter().enumerate().flat_map(|(si, s)| s.files.iter().flat_map(move |f| f.iter().enumerate().map(move |(li, r)| ((si, li), selectable(r))))).collect();
+        let cells: Vec<((usize, usize), bool)> = (0..lib.group_count()).flat_map(|g| lib.group_photos(g).enumerate().map(move |(at, r)| ((g, at), selectable(r)))).collect();
         nearest_in(&cells, from, forward)
     }
 
@@ -431,14 +481,13 @@ impl Grid {
         let l = &self.layout;
         match jump {
             Jump::Offset(y) => Some(y),
-            Jump::Folder(id) => lib.section_index(id).and_then(|si| l.section_row.get(si)).map(|&r| l.tops[r]),
-            Jump::Cell(id, local) => {
-                let si = lib.section_index(id)?;
-                let row = l.section_row.get(si)? + 1 + local / l.cols.max(1);
+            Jump::Group(key) => lib.group_index(key).and_then(|g| l.group_row.get(g)).map(|&r| l.tops[r]),
+            Jump::Cell(key, local) => {
+                let row = l.row_of(lib.group_index(key)?, local)?;
                 let (top, bottom) = (*l.tops.get(row)?, *l.tops.get(row + 1)?);
                 let bottom = bottom.min(top + l.row_h);
                 if top < self.offset_y {
-                    Some(top)
+                    Some(l.heading_of(row).map_or(top, |h| l.tops[h]))
                 } else if bottom > self.offset_y + self.height {
                     Some(bottom - self.height)
                 } else {
@@ -450,11 +499,15 @@ impl Grid {
 
     /// Where the viewport top belongs after a relayout, so the same content stays under it.
     fn restore(&self, lib: &Library, a: &Anchor) -> Option<f32> {
+        if lib.by_date() && self.offset_y <= 0.0 {
+            // Newer months load in above the first one; someone at the top wants to stay there.
+            return Some(0.0);
+        }
         let l = &self.layout;
-        let si = lib.section_index(a.folder_id)?;
-        let header = *l.section_row.get(si)?;
-        let section_end = l.section_row.get(si + 1).copied().unwrap_or(l.rows.len());
-        let row = if a.header { header } else { (header + 1 + a.item / l.cols.max(1)).min(section_end - 1) };
+        let g = lib.group_index(a.group)?;
+        let item = a.photo.and_then(|id| lib.group_photos(g).position(|f| f.id == id)).unwrap_or(a.item);
+        let row = if a.header { *l.group_row.get(g)? } else { l.row_of(g, item)? };
+        let row = if a.days { l.heading_of(row).unwrap_or(row) } else { row };
         Some(l.tops[row] + a.delta)
     }
 
@@ -467,19 +520,22 @@ impl Grid {
         let key = (cols, self.thumb_px, lib.version);
         self.height = ui.available_height();
         if self.layout.key != key || self.layout.row_h != row_h {
-            self.layout = Layout::build(&lib.sections, cols, row_h);
+            self.layout = Self::lay_out(lib, cols, row_h);
             self.layout.key = key;
             if lib.order_epoch != self.seen_order_epoch {
                 // A new sort order starts at the top.
                 self.seen_order_epoch = lib.order_epoch;
                 self.anchor = None;
-                if !matches!(self.jump, Some(Jump::Folder(_))) {
+                if !matches!(self.jump, Some(Jump::Group(_))) {
                     self.jump = Some(Jump::Offset(0.0));
                 }
+            } else if let Some(top) = self.top_group.filter(|_| lib.flip_epoch != self.seen_flip_epoch) {
+                self.jump = Some(Jump::Group(top));
             } else if self.jump.is_none() {
                 // Anything else that moved content above the viewport: keep what was at the top.
                 self.jump = self.anchor.as_ref().and_then(|a| self.restore(lib, a)).map(Jump::Offset);
             }
+            self.seen_flip_epoch = lib.flip_epoch;
         }
         if lib.version != self.checked_version && lib.listed() && !self.selection.current().is_empty() {
             // A refresh may have removed a selected file (a held one is kept: it may be from elsewhere).
@@ -495,13 +551,22 @@ impl Grid {
         if let Some(jump) = self.jump.take() {
             if let Some(y) = self.resolve(lib, jump) {
                 area = area.vertical_scroll_offset(y.max(0.0));
-                self.jumped = matches!(jump, Jump::Folder(_));
+                self.jumped = matches!(jump, Jump::Group(_));
             }
         }
-        let sections = &lib.sections;
+        if lib.by_date() {
+            // The description box is only in a folder's header. Left open it would hold the keyboard unseen.
+            if let Some(edit) = self.editing.take() {
+                let text = edit.draft.trim().to_owned();
+                if text != edit.original {
+                    self.saved_descriptions.push((edit.folder_id, text));
+                }
+            }
+        }
         let layout = &self.layout;
         let selection = &self.selection;
         let mut clicked: Option<(i64, ClickMode)> = None;
+        let mut day_clicked: Option<Vec<i64>> = None;
         let mut double_clicked: Option<i64> = None;
         let mut right_clicked: Option<i64> = None;
         let mut picked: Vec<Pick> = Vec::new();
@@ -515,7 +580,7 @@ impl Grid {
         let mut finished_edit = false;
         let mut start_edit: Option<i64> = None;
         let mut top_folder = None;
-        let mut current_section = self.current_section;
+        let mut top_group = None;
         let mut first_screen_full = self.first_screen_full;
         let started = self.started;
         area.show_viewport(ui, |ui, viewport| {
@@ -529,24 +594,38 @@ impl Grid {
             if ui.interact(backdrop, ui.scope_id().with("backdrop"), Sense::click()).clicked() {
                 background_clicked = true;
             }
-            if let Some(&row @ (Row::Header { section } | Row::Photos { section, .. })) = layout.rows.get(visible.start) {
-                current_section = section;
-                top_folder = sections.get(section).map(|s| s.row.folder_id);
-                if let Some(s) = sections.get(section) {
-                    let (header, item) = match row {
-                        Row::Photos { start, .. } => (false, start),
-                        Row::Header { .. } => (true, 0),
-                    };
-                    anchor = Some(Anchor { folder_id: s.row.folder_id, header, item, delta: viewport.min.y - layout.tops[visible.start] });
-                }
+            if let Some(&row) = layout.rows.get(visible.start) {
+                let (group, item) = match row {
+                    Row::Photos { group, start, .. } | Row::Days { group, start, .. } => (group, start),
+                    Row::Header { group } => (group, 0),
+                };
+                let (header, days) = (matches!(row, Row::Header { .. }), matches!(row, Row::Days { .. }));
+                top_group = lib.group_key(group);
+                top_folder = lib.group_folder(group, item);
+                let photo = lib.group_photo(group, item).map(|f| f.id);
+                anchor = top_group.map(|group| Anchor { group, header, days, item, photo, delta: viewport.min.y - layout.tops[visible.start] });
             }
             let mut all_drawn = true;
             for r in visible.clone() {
                 let top = origin.y + layout.tops[r];
                 match layout.rows[r] {
-                    Row::Header { section } => {
-                        let s = &sections[section];
+                    Row::Header { group } => {
                         let rect = Rect::from_min_size(egui::pos2(origin.x, top), Vec2::new(ui.max_rect().width(), HEADER_H - 4.0));
+                        let folder = match lib.group_key(group) {
+                            Some(GroupKey::Month(year, month)) => {
+                                painter.rect_filled(rect, CornerRadius::ZERO, BG_HEADER);
+                                if ui.interact(rect, ui.scope_id().with(("month", year, month)), Sense::click()).clicked() {
+                                    background_clicked = true;
+                                }
+                                painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, month_title(year, month), egui::FontId::proportional(14.0), TEXT);
+                                painter.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, count_label(lib.group_len(group)), egui::FontId::proportional(12.0), TEXT_DIM);
+                                continue;
+                            }
+                            Some(GroupKey::Folder(id) | GroupKey::Undated(id)) => id,
+                            None => continue,
+                        };
+                        let undated = lib.by_date();
+                        let Some(s) = lib.section_index(folder).map(|i| &lib.sections[i]) else { continue };
                         // A hidden folder header is faded like a hidden cell.
                         let mut painter = painter.clone();
                         if s.row.hidden {
@@ -562,7 +641,8 @@ impl Grid {
                                 picked.push(Pick { cmd, folder: Some(s.row.path.clone()), photo: None });
                             }
                         });
-                        let date = s.row.date.map(format_date);
+                        // An undated group is part of its folder, so the folder's own date would mislead.
+                        let date = if undated { Some("No date".to_owned()) } else { s.row.date.map(format_date) };
                         let name = painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, s.name(), egui::FontId::proportional(14.0), TEXT);
                         // A renamed folder still shows what it is called on disk,
                         // and many folders share a name, so the parent tells them apart.
@@ -581,11 +661,11 @@ impl Grid {
                             tail += 8.0 + galley.size().x;
                         }
                         let left_end = tail;
-                        let count = count_label(s.len());
+                        let count = count_label(lib.group_len(group));
                         let counts = painter.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, date.map_or(count.clone(), |d| format!("{d}    {count}")), egui::FontId::proportional(12.0), TEXT_DIM);
                         // The description sits between the name and the count.
                         let desc = Rect::from_min_max(egui::pos2(left_end + 16.0, rect.top() + 3.0), egui::pos2(counts.left() - 16.0, rect.bottom() - 3.0));
-                        if desc.width() > 60.0 {
+                        if desc.width() > 60.0 && !undated {
                             let id = ui.scope_id().with(("desc", s.row.folder_id));
                             match editing.as_mut().filter(|e| e.folder_id == s.row.folder_id) {
                                 Some(edit) => {
@@ -625,12 +705,31 @@ impl Grid {
                             }
                         }
                     }
-                    Row::Photos { section, start } => {
-                        let Some(files) = &sections[section].files else {
+                    Row::Days { group, start, first, end } => {
+                        let Some(GroupKey::Month(year, month)) = lib.group_key(group) else { continue };
+                        let days = lib.group_days(group);
+                        for d in first..end.min(days.len()) {
+                            let photos = days[d].start..days.get(d + 1).map_or(lib.group_len(group), |next| next.start);
+                            let left = origin.x + (photos.start - start) as f32 * cell + CELL_PAD;
+                            let width = photos.len().min(cols) as f32 * cell - CELL_PAD * 2.0;
+                            let rect = Rect::from_min_size(egui::pos2(left, top), Vec2::new(width, DAY_H));
+                            let resp = ui.interact(rect, ui.scope_id().with(("day", year, month, days[d].day)), Sense::click());
+                            let colour = if resp.hovered() { TEXT } else { TEXT_DIM };
+                            paint_clipped(&painter, &day_title(year, month, days[d].day), egui::FontId::proportional(12.0), colour, egui::pos2(left, rect.center().y), width, false);
+                            // The line spans the day's photos, which is what tells days on one row apart.
+                            painter.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, BORDER));
+                            let count = photos.len();
+                            if resp.on_hover_text(format!("Select {}", count_label(count))).clicked() {
+                                day_clicked = Some(photos.filter_map(|at| lib.group_photo(group, at)).filter(|f| selectable(f)).map(|f| f.id).collect());
+                            }
+                        }
+                    }
+                    Row::Photos { group, start, len } => {
+                        if lib.group_loaded(group) == 0 {
                             all_drawn = false;
                             continue;
-                        };
-                        for (c, f) in files.iter().skip(start).take(cols).enumerate() {
+                        }
+                        for (c, f) in (start..start + len).map_while(|at| lib.group_photo(group, at)).enumerate() {
                             let cell_rect = Rect::from_min_size(egui::pos2(origin.x + c as f32 * cell, top), Vec2::splat(cell));
                             // A hidden photo: the whole cell at 55%.
                             let mut painter = painter.clone();
@@ -685,10 +784,8 @@ impl Grid {
             // Files on or near the screen that core has not generated a thumbnail for.
             let near = layout.visible(viewport.min.y - cell * 3.0, viewport.max.y + cell * 3.0);
             for r in near {
-                if let Row::Photos { section, start } = layout.rows[r] {
-                    if let Some(files) = &sections[section].files {
-                        needs_generating.extend(files.iter().skip(start).take(cols).filter(|f| selectable(f) && f.thumb_state != ThumbState::Generated).map(|f| f.id));
-                    }
+                if let Row::Photos { group, start, len } = layout.rows[r] {
+                    needs_generating.extend((start..start + len).map_while(|at| lib.group_photo(group, at)).filter(|f| selectable(f) && f.thumb_state != ThumbState::Generated).map(|f| f.id));
                 }
             }
 
@@ -696,12 +793,10 @@ impl Grid {
             let below = layout.visible(viewport.max.y, viewport.max.y + viewport.height() * 2.0);
             let mut prefetch = Vec::new();
             for r in below {
-                if let Row::Photos { section, start } = layout.rows[r] {
-                    if let Some(files) = &sections[section].files {
-                        for f in files.iter().skip(start).take(cols) {
-                            if selectable(f) && !tex.has(f.id) && !tex.failed(f.id) {
-                                prefetch.push(tex.job_for(f));
-                            }
+                if let Row::Photos { group, start, len } = layout.rows[r] {
+                    for f in (start..start + len).map_while(|at| lib.group_photo(group, at)) {
+                        if selectable(f) && !tex.has(f.id) && !tex.failed(f.id) {
+                            prefetch.push(tex.job_for(f));
                         }
                     }
                 }
@@ -711,8 +806,7 @@ impl Grid {
             prefetch.append(&mut wanted);
             wanted = prefetch;
         });
-        self.current_section = current_section;
-        self.top_folder = top_folder;
+        self.top_group = top_group;
         self.first_screen_full = first_screen_full;
         self.offset_y = offset_y;
         if anchor.is_some() {
@@ -734,6 +828,10 @@ impl Grid {
             ui.ctx().request_repaint();
         } else if let Some((id, mode)) = clicked {
             self.click(lib, id, mode);
+        } else if let Some(ids) = day_clicked.filter(|ids| !ids.is_empty()) {
+            // Anchored in the day, so Select All widens to its month and not the one at the top.
+            self.selection.replace(ids[0]);
+            self.selection.set_all(ids);
         } else if background_clicked {
             self.selection.clear();
         }
@@ -862,8 +960,8 @@ fn format_date(ms: i64) -> String {
     use time::format_description::{self, BorrowedFormatItem};
     static FORMAT: OnceLock<Vec<BorrowedFormatItem<'static>>> = OnceLock::new();
     let fmt = FORMAT.get_or_init(|| format_description::parse_borrowed::<2>("[month repr:short] [day padding:none], [year]").unwrap_or_default());
-    // The header shows the date in local time, as `Intl.DateTimeFormat` does.
-    crate::order::local_datetime(ms).and_then(|d| d.format(fmt).ok()).unwrap_or_default()
+    // Stored as wall-clock time, so it is formatted without a zone shift.
+    crate::order::taken_datetime(ms).and_then(|d| d.format(fmt).ok()).unwrap_or_default()
 }
 
 /// Opacity of a hidden photo cell and a hidden folder header.
@@ -981,5 +1079,65 @@ mod tests {
         assert!(!low_res(&FileRow { hash: Some("h".into()), ..f.clone() }));
         assert!(low_res(&FileRow { thumb_state: ThumbState::EmbeddedShown, hash: Some("h".into()), ..f.clone() }));
         assert!(low_res(&FileRow { thumb_state: ThumbState::Generated, hash: None, ..f }));
+    }
+
+    fn days(starts: &[usize]) -> Vec<Day> {
+        starts.iter().enumerate().map(|(i, &start)| Day { day: i as u8 + 1, start }).collect()
+    }
+
+    type Spans = Vec<(usize, usize)>;
+
+    /// Photo rows as (start, len), and heading rows as (first day, end day).
+    fn shape(l: &Layout) -> (Spans, Spans) {
+        let photos = l.rows.iter().filter_map(|r| if let Row::Photos { start, len, .. } = r { Some((*start, *len)) } else { None });
+        let heads = l.rows.iter().filter_map(|r| if let Row::Days { first, end, .. } = r { Some((*first, *end)) } else { None });
+        (photos.collect(), heads.collect())
+    }
+
+    #[test]
+    fn small_days_share_a_row_and_a_long_day_stands_alone() {
+        // Days of 1, 2, 2, 6 and 1 photos, four to a row.
+        let d = days(&[0, 1, 3, 5, 11]);
+        let l = Layout::build([(12, &d[..])].into_iter(), 4, 100.0);
+        assert_eq!(shape(&l), (vec![(0, 3), (3, 2), (5, 4), (9, 2), (11, 1)], vec![(0, 2), (2, 3), (3, 4), (4, 5)]));
+        assert_eq!(l.total(), HEADER_H + 4.0 * DAY_H + 5.0 * 100.0 + CELL_PAD);
+        // One column: every day on its own.
+        assert_eq!(shape(&Layout::build([(12, &d[..])].into_iter(), 1, 100.0)).1.len(), 5);
+    }
+
+    #[test]
+    fn without_days_rows_are_full_but_the_last() {
+        let l = Layout::build([(5, &[][..]), (0, &[][..]), (4, &[][..])].into_iter(), 4, 100.0);
+        assert_eq!(shape(&l), (vec![(0, 4), (4, 1), (0, 4)], vec![]));
+        assert_eq!(l.total(), 3.0 * (HEADER_H + CELL_PAD) + 300.0);
+    }
+
+    #[test]
+    fn a_photo_is_found_under_its_heading() {
+        let d = days(&[0, 1, 3, 5, 11]);
+        let l = Layout::build([(12, &d[..])].into_iter(), 4, 100.0);
+        for at in 0..12 {
+            let row = l.row_of(0, at).unwrap();
+            assert!(matches!(l.rows[row], Row::Photos { start, len, .. } if (start..start + len).contains(&at)), "{at}");
+        }
+        assert_eq!(l.heading_of(l.row_of(0, 0).unwrap()), Some(1));
+        // The second row of the long day has photos above it, not a heading.
+        assert_eq!(l.heading_of(l.row_of(0, 9).unwrap()), None);
+        assert_eq!(l.row_of(1, 0), None);
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column_across_days_and_groups() {
+        let d = days(&[0, 1, 3, 5, 11]);
+        let l = Layout::build([(12, &d[..]), (3, &[][..]), (4, &[][..])].into_iter(), 4, 100.0);
+        let step = |g, at, down| l.step_row(g, at, down, |g| g != 1);
+        assert_eq!(step(0, 2, true), Some((0, 4)));
+        assert_eq!(step(0, 4, true), Some((0, 6)));
+        assert_eq!(step(0, 8, true), Some((0, 10)));
+        assert_eq!(step(0, 6, false), Some((0, 4)));
+        // Group 1 is not loaded, so it is passed over both ways.
+        assert_eq!(step(0, 11, true), Some((2, 0)));
+        assert_eq!(step(2, 3, false), Some((0, 11)));
+        assert_eq!((step(0, 0, false), step(2, 0, true)), (None, None));
     }
 }

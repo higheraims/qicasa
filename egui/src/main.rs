@@ -23,6 +23,7 @@ mod app;
 mod bench;
 mod chrome;
 mod commands;
+mod dates;
 mod dialogs;
 mod export;
 mod fatal;

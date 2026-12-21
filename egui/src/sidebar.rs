@@ -1,7 +1,8 @@
 //! The folder pane on the left, a Folders
 //! collection with a tree view (one node per root, nested folders) and a flat
 //! view (every folder, in the grid's order, under year dividers for the date
-//! sort). Only the rows on screen are laid out.
+//! sort), or in the Date view the years and months photos were taken in. Only the
+//! rows on screen are laid out.
 
 use qicasa_core::pathkey::trim_key;
 use std::collections::HashSet;
@@ -12,6 +13,7 @@ use eframe::egui::{self, Color32, Rect, Sense, Shape, Stroke, Vec2};
 use crate::albums::sidebar::{AlbumsSection, TagsSection};
 use crate::albums::{AlbumKey, Source};
 use crate::commands::{Command, Entry};
+use crate::dates::{month_name, DateOrder, GroupKey};
 use crate::immich::{sidebar::ImmichSection, Immich};
 use crate::library::Library;
 use crate::order::{FlatSort, FolderView};
@@ -37,6 +39,8 @@ pub struct Goto {
 pub enum Action {
     /// Show the folder in the grid.
     Goto(Goto),
+    /// Show a group of the Date view; `same` as in `Goto`.
+    Date { key: GroupKey, same: bool },
     /// Show a People page.
     People(Selection),
     /// Show an album, an auto album or a tag.
@@ -79,6 +83,22 @@ enum Row {
     Scanning,
     Year(i32),
     Flat(usize),
+    /// The flat date sort's divider over the folders with no dated photo.
+    NoYear,
+    /// The Date view: a year with its photo count and its first group, a month, the "No date"
+    /// heading, and a folder's photos with no date.
+    DateYear { year: i32, count: usize, first: usize },
+    DateMonth(usize),
+    NoDate { count: usize, first: usize },
+    Undated(usize),
+}
+
+/// The "No date" heading's key in the expansion set.
+const NO_DATE: &str = "nodate";
+
+/// A year's key in the expansion set.
+fn year_key(year: i32) -> String {
+    format!("year:{year}")
 }
 
 #[derive(PartialEq)]
@@ -101,6 +121,8 @@ pub struct Sidebar {
     collapsed_roots: HashSet<i64>,
     /// The highlighted folder's absolute path: the last click, or the topmost section on screen.
     selected_path: Option<String>,
+    /// The highlighted group of the Date view.
+    selected_date: Option<GroupKey>,
     roots: Vec<RootEntry>,
     rows: Vec<Row>,
     key: Option<RowsKey>,
@@ -127,6 +149,7 @@ impl Default for Sidebar {
             expanded: HashSet::new(),
             collapsed_roots: HashSet::new(),
             selected_path: None,
+            selected_date: None,
             roots: Vec::new(),
             rows: Vec::new(),
             key: None,
@@ -177,6 +200,28 @@ impl Sidebar {
         self.selected_path.as_deref()
     }
 
+    pub fn highlighted_date(&self) -> Option<GroupKey> {
+        self.selected_date
+    }
+
+    /// The Date view's `sync_to`: highlight the group, open what holds it and bring it into view.
+    pub fn sync_to_date(&mut self, key: GroupKey) {
+        self.selected_date = Some(key);
+        self.scroll_to_selected = true;
+        self.open_date(key);
+    }
+
+    fn open_date(&mut self, key: GroupKey) {
+        let parent = match key {
+            GroupKey::Month(year, _) => year_key(year),
+            GroupKey::Undated(_) => NO_DATE.to_owned(),
+            GroupKey::Folder(_) => return,
+        };
+        if self.expanded.insert(parent) {
+            self.expand_version += 1;
+        }
+    }
+
     /// The grid scrolled to the section at `path`: highlight it, open its ancestors
     /// in the tree, and bring its row into view.
     pub fn sync_to(&mut self, lib: &Library, path: &str) {
@@ -211,7 +256,8 @@ impl Sidebar {
             return;
         }
         let started = Instant::now();
-        if self.key.as_ref().is_none_or(|k| k.structure != key.structure) {
+        // The Date view shows no folder tree, and leaving it always changes the structure version.
+        if lib.view != FolderView::Date && self.key.as_ref().is_none_or(|k| k.structure != key.structure) {
             self.roots = lib
                 .roots_in_order()
                 .into_iter()
@@ -247,10 +293,15 @@ impl Sidebar {
             }
             FolderView::Flat => {
                 let mut last_year = None;
+                let mut undated = false;
                 for (i, s) in lib.sections.iter().enumerate() {
-                    // Year dividers belong to the date sort only; folders without a date get none.
+                    // Year dividers belong to the date sort only.
                     if lib.flat_sort == FlatSort::Date {
-                        if let Some(y) = s.row.date.and_then(crate::order::local_year) {
+                        if s.row.date.is_none() && !undated {
+                            self.rows.push(Row::NoYear);
+                            undated = true;
+                        }
+                        if let Some(y) = s.row.date.and_then(crate::order::taken_year) {
                             if last_year != Some(y) {
                                 self.rows.push(Row::Year(y));
                                 last_year = Some(y);
@@ -258,6 +309,30 @@ impl Sidebar {
                         }
                     }
                     self.rows.push(Row::Flat(i));
+                }
+            }
+            FolderView::Date => {
+                let year_of = |k: GroupKey| if let GroupKey::Month(y, _) = k { Some(y) } else { None };
+                let mut first = 0;
+                // One run per year, then one of everything with no date.
+                for run in lib.date_groups().chunk_by(|a, b| year_of(a.key) == year_of(b.key)) {
+                    let count = run.iter().map(|g| g.photos.len()).sum();
+                    let groups = first..first + run.len();
+                    match year_of(run[0].key) {
+                        Some(year) => {
+                            self.rows.push(Row::DateYear { year, count, first });
+                            if self.expanded.contains(&year_key(year)) {
+                                self.rows.extend(groups.clone().map(Row::DateMonth));
+                            }
+                        }
+                        None => {
+                            self.rows.push(Row::NoDate { count, first });
+                            if self.expanded.contains(NO_DATE) {
+                                self.rows.extend(groups.clone().map(Row::Undated));
+                            }
+                        }
+                    }
+                    first = groups.end;
                 }
             }
         }
@@ -283,29 +358,40 @@ impl Sidebar {
             action = Some(Action::Immich(id, name));
         }
         self.folders_dim = active.people.is_some() || active.surface.is_some() || active.immich.is_some();
-        if let Some(goto) = self.show_folders(ui, lib, menus.folder) {
-            action = Some(Action::Goto(goto));
-        }
-        action
+        self.show_folders(ui, lib, menus.folder).or(action)
     }
 
-    /// The Folders collection. Returns the folder the user clicked, if any.
-    fn show_folders(&mut self, ui: &mut egui::Ui, lib: &mut Library, folder_menu: &dyn Fn(&str, &Library) -> Vec<Entry>) -> Option<Goto> {
+    /// The Folders collection, or Dates in the Date view. Returns what the user clicked, if anything.
+    fn show_folders(&mut self, ui: &mut egui::Ui, lib: &mut Library, folder_menu: &dyn Fn(&str, &Library) -> Vec<Entry>) -> Option<Action> {
         self.ensure_built(lib);
         self.collection_header(ui, lib);
+        // The header may have changed the view, and the rows index into the old one's groups.
+        self.ensure_built(lib);
         if !self.folders_open {
             return None;
         }
         if lib.view == FolderView::Flat {
             self.sort_row(ui, lib);
+        } else if lib.view == FolderView::Date {
+            self.date_row(ui, lib);
+            // The rows may have changed order under it.
+            self.ensure_built(lib);
         }
         if self.rows.is_empty() {
-            let msg = if lib.view == FolderView::Flat { "No folders yet." } else { "No watched folders yet." };
+            let msg = match lib.view {
+                FolderView::Tree => "No watched folders yet.",
+                FolderView::Flat => "No folders yet.",
+                FolderView::Date => "No photos yet.",
+            };
             ui.label(egui::RichText::new(msg).size(12.0).color(TEXT_MUTED));
             return None;
         }
 
-        let selected_row = self.selected_path.as_deref().and_then(|p| self.rows.iter().position(|r| self.row_path(lib, *r).is_some_and(|rp| rp == p)));
+        let selected_row = if lib.view == FolderView::Date {
+            self.selected_date.and_then(|key| self.rows.iter().position(|r| matches!(*r, Row::DateMonth(g) | Row::Undated(g) if lib.group_key(g) == Some(key))))
+        } else {
+            self.selected_path.as_deref().and_then(|p| self.rows.iter().position(|r| self.row_path(lib, *r).is_some_and(|rp| rp == p)))
+        };
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
         // Bring the highlighted row into view: scroll only as far as it takes ("nearest").
         if std::mem::take(&mut self.scroll_to_selected) {
@@ -321,6 +407,8 @@ impl Sidebar {
         }
 
         let mut goto = None;
+        let mut goto_date = None;
+        let mut toggled_date: Option<String> = None;
         let mut picked: Vec<(Command, String)> = Vec::new();
         let mut toggled_node: Option<(String, usize)> = None;
         let mut toggled_root: Option<i64> = None;
@@ -328,9 +416,42 @@ impl Sidebar {
         let out = area.show_rows(ui, TREE_ROW_H, self.rows.len(), |ui, range| {
             for i in range {
                 match self.rows[i] {
-                    Row::Year(y) => {
+                    Row::DateYear { first, .. } | Row::NoDate { first, .. } => {
+                        let (name, key, count) = match self.rows[i] {
+                            Row::DateYear { year, count, .. } => (year.to_string(), year_key(year), count),
+                            Row::NoDate { count, .. } => ("No date".to_owned(), NO_DATE.to_owned(), count),
+                            _ => continue,
+                        };
+                        let open = self.expanded.contains(&key);
+                        let (clicked, caret_clicked, _) = tree_row(ui, TREE_ROW_PAD, false, Some(open), &name, count as i64, &name);
+                        if caret_clicked {
+                            toggled_date = Some(key);
+                        } else if clicked {
+                            goto_date = lib.group_key(first);
+                        }
+                    }
+                    Row::DateMonth(g) | Row::Undated(g) => {
+                        let Some(key) = lib.group_key(g) else { continue };
+                        let selected = !self.folders_dim && self.selected_date == Some(key);
+                        let pad = TREE_ROW_PAD + TREE_CARET_W + 2.0 + TREE_INDENT;
+                        let count = lib.group_len(g) as i64;
+                        let clicked = match key {
+                            GroupKey::Month(year, month) => label_row(ui, pad, selected, month_name(month), count, &crate::dates::month_title(year, month)).clicked(),
+                            GroupKey::Undated(id) | GroupKey::Folder(id) => {
+                                let Some(s) = lib.section_index(id).map(|i| &lib.sections[i]) else { continue };
+                                let resp = label_row(ui, pad, selected, s.name(), count, &s.row.path);
+                                folder_context(&resp, &s.row.path, folder_menu, lib, &mut picked);
+                                resp.clicked()
+                            }
+                        };
+                        if clicked {
+                            goto_date = Some(key);
+                        }
+                    }
+                    Row::Year(_) | Row::NoYear => {
+                        let text = if let Row::Year(y) = self.rows[i] { y.to_string() } else { "No date".to_owned() };
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TREE_ROW_H), Sense::hover());
-                        let galley = ui.painter().layout_no_wrap(y.to_string(), small_heading_font(), TEXT_MUTED);
+                        let galley = ui.painter().layout_no_wrap(text, small_heading_font(), TEXT_MUTED);
                         ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.bottom() - 3.0 - galley.size().y), galley, TEXT_MUTED);
                     }
                     Row::Scanning => {
@@ -418,7 +539,19 @@ impl Sidebar {
             g.same = self.selected_path.as_deref() == Some(g.path.as_str());
             self.selected_path = Some(g.path.clone());
         }
-        goto
+        if let Some(key) = toggled_date {
+            if !self.expanded.remove(&key) {
+                self.expanded.insert(key);
+            }
+            self.expand_version += 1;
+        }
+        if let Some(key) = goto_date {
+            let same = self.selected_date == Some(key);
+            self.selected_date = Some(key);
+            self.open_date(key);
+            return Some(Action::Date { key, same });
+        }
+        goto.map(Action::Goto)
     }
 
     /// The absolute path a row stands for, for finding the highlighted one.
@@ -427,22 +560,30 @@ impl Sidebar {
             Row::Root(ri) => Some(trim_key(&self.roots[ri].path)),
             Row::Node { root, node, .. } => Some(self.roots[root].tree.nodes[node].abs_path.as_str()),
             Row::Flat(si) => Some(lib.sections[si].row.path.as_str()),
-            Row::Year(_) | Row::Scanning => None,
+            Row::Year(_) | Row::NoYear | Row::Scanning | Row::DateYear { .. } | Row::DateMonth(_) | Row::NoDate { .. } | Row::Undated(_) => None,
         }
     }
 
-    /// Sidebar collection header: caret, FOLDERS (count), and the tree/flat toggle.
+    /// Sidebar collection header: caret, FOLDERS or DATES (count), and the view toggle.
     fn collection_header(&mut self, ui: &mut egui::Ui, lib: &mut Library) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let count = if lib.view == FolderView::Flat { lib.sections.len() } else { lib.roots.len() };
-            if collection_toggle(ui, "Folders", count, self.folders_open) {
+            let (title, count) = match lib.view {
+                FolderView::Tree => ("Folders", lib.roots.len()),
+                FolderView::Flat => ("Folders", lib.sections.len()),
+                FolderView::Date => ("Dates", lib.date_groups().iter().filter(|g| matches!(g.key, GroupKey::Month(..))).count()),
+            };
+            if collection_toggle(ui, title, count, self.folders_open) {
                 self.folders_open = !self.folders_open;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let mut view = lib.view;
+                // Right to left, so the first drawn is the last read.
+                if view_button(ui, ViewIcon::Date, lib.view == FolderView::Date, "Date view").clicked() {
+                    view = FolderView::Date;
+                }
                 if view_button(ui, ViewIcon::Flat, lib.view == FolderView::Flat, "Flat folder view").clicked() {
                     view = FolderView::Flat;
                 }
@@ -454,6 +595,33 @@ impl Sidebar {
                 }
             });
         });
+        ui.add_space(2.0);
+    }
+
+    /// The Date view's row: which month comes first, day or month headings, and the reverse button.
+    fn date_row(&mut self, ui: &mut egui::Ui, lib: &mut Library) {
+        let mut order: DateOrder = lib.date_order;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let label = |oldest: bool| if oldest { "Oldest first" } else { "Newest first" };
+            let small = |t: &str| egui::RichText::new(t).size(11.0).color(TEXT_DIM);
+            egui::ComboBox::from_id_salt("date-order")
+                .width((ui.available_width() - 124.0).max(60.0))
+                .selected_text(small(label(order.oldest_first)))
+                .show_ui(ui, |ui| {
+                    for oldest in [false, true] {
+                        ui.selectable_value(&mut order.oldest_first, oldest, label(oldest));
+                    }
+                })
+                .response
+                .on_hover_text("Which month comes first");
+            ui.selectable_value(&mut order.by_day, true, small("Day")).on_hover_text("Group by day");
+            ui.selectable_value(&mut order.by_day, false, small("Month")).on_hover_text("Group by month");
+            if view_button(ui, ViewIcon::Reverse, order.reverse, "Reverse the photos in each month").clicked() {
+                order.reverse = !order.reverse;
+            }
+        });
+        lib.set_date_order(order);
         ui.add_space(2.0);
     }
 
@@ -586,6 +754,7 @@ fn paint_label(ui: &egui::Ui, row: Rect, label_left: f32, selected: bool, hovere
 enum ViewIcon {
     Tree,
     Flat,
+    Date,
     Reverse,
 }
 
@@ -608,6 +777,14 @@ fn view_button(ui: &mut egui::Ui, icon: ViewIcon, active: bool, tip: &str) -> eg
         ViewIcon::Flat => {
             for y in [-4.0, 0.0, 4.0] {
                 painter.line_segment([at(-5.0, y), at(5.0, y)], stroke);
+            }
+        }
+        ViewIcon::Date => {
+            // A calendar page: a frame, its heading bar and two binding rings.
+            painter.rect_stroke(Rect::from_min_max(at(-5.0, -4.0), at(5.0, 5.0)), 0.0, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([at(-5.0, -1.0), at(5.0, -1.0)], stroke);
+            for x in [-2.5, 2.5] {
+                painter.line_segment([at(x, -6.0), at(x, -4.0)], stroke);
             }
         }
         ViewIcon::Reverse => {
