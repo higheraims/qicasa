@@ -29,8 +29,9 @@ pub const ORANGE: Color32 = Color32::from_rgb(0xe8, 0x82, 0x0c);
 pub const WORDMARK: &str = "wordmark";
 
 /// Use the system's default sans-serif font. The font stack falls through to
-/// `sans-serif`, so ask fontconfig what that is; egui's own fonts stay
-/// behind it as fallbacks for symbols the system font lacks.
+/// `sans-serif`, so ask fontconfig what that is (on Windows and macOS, take the
+/// system UI font from its fixed path); egui's own fonts stay behind it as
+/// fallbacks for symbols the system font lacks.
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut add = |name: &str, pattern: &str| -> bool {
@@ -47,9 +48,9 @@ fn load_fonts(ctx: &egui::Context) {
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "system-sans".to_owned());
     }
     // Segoe UI has no stars (U+2605, U+2606), and neither have egui's own fonts. On
-    // Linux the system sans-serif usually does. Segoe UI Symbol goes last, so it only
-    // fills gaps.
-    #[cfg(windows)]
+    // Linux the system sans-serif usually does. Segoe UI Symbol on Windows, and Arial
+    // Unicode on macOS, go last, so they only fill gaps.
+    #[cfg(any(windows, target_os = "macos"))]
     if add("symbols", "symbols") {
         fonts.families.entry(egui::FontFamily::Proportional).or_default().push("symbols".to_owned());
     }
@@ -61,9 +62,9 @@ fn load_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// The font file for `pattern`: fontconfig's pick on Unix, a stock font from
+/// The font file for `pattern`: fontconfig's pick on Linux, a stock font from
 /// `%WINDIR%\Fonts` on Windows (Segoe UI for the sans-serif body, bold for the wordmark,
-/// Segoe UI Symbol for `symbols`).
+/// Segoe UI Symbol for `symbols`), or one from `/System/Library/Fonts` on macOS.
 #[cfg(windows)]
 fn font_file(pattern: &str) -> Option<PathBuf> {
     let file = match pattern {
@@ -76,13 +77,27 @@ fn font_file(pattern: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-#[cfg(unix)]
+/// macOS ships no fontconfig. The body is San Francisco (SFNS.ttf, macOS 11 and
+/// later), a variable font that egui draws at its default instance, Regular. A
+/// variable font gives egui no way to pick Bold, so the wordmark takes Arial Bold.
+/// Arial stands in for the body on a system without SFNS.ttf.
+#[cfg(target_os = "macos")]
+fn font_file(pattern: &str) -> Option<PathBuf> {
+    let candidates: &[&str] = match pattern {
+        "symbols" => &["/System/Library/Fonts/Supplemental/Arial Unicode.ttf"],
+        p if p.ends_with(":bold") => &["/System/Library/Fonts/Supplemental/Arial Bold.ttf"],
+        _ => &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"],
+    };
+    candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn font_file(pattern: &str) -> Option<PathBuf> {
     fc_match(pattern)
 }
 
 /// The font file fontconfig picks for `pattern`.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn fc_match(pattern: &str) -> Option<PathBuf> {
     let out = std::process::Command::new("fc-match").args(["--format=%{file}", pattern]).output().ok()?;
     let path = String::from_utf8(out.stdout).ok()?;

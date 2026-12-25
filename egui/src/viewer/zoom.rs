@@ -24,6 +24,16 @@ pub fn fit_size(natural: Vec2, area: Vec2) -> Vec2 {
     natural * scale.max(0.0)
 }
 
+/// Size of the photo scaled, up or down, until its width or its height meets the
+/// area's: the slideshow's fit.
+pub fn fit_size_upscaled(natural: Vec2, area: Vec2) -> Vec2 {
+    if natural.x <= 0.0 || natural.y <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let scale = (area.x / natural.x).min(area.y / natural.y);
+    natural * scale.max(0.0)
+}
+
 /// The wrap: the fitted photo centred in an area of size `area`, in area coordinates.
 pub fn wrap_rect(fit: Vec2, area: Vec2) -> Rect {
     Rect::from_min_size(((area - fit) * 0.5).to_pos2(), fit)
@@ -112,6 +122,14 @@ mod tests {
         assert_eq!(fit_size(vec2(2000.0, 800.0), AREA), vec2(1000.0, 400.0));
         assert_eq!(fit_size(vec2(800.0, 1600.0), AREA), vec2(400.0, 800.0));
         assert_eq!(fit_size(vec2(0.0, 0.0), AREA), Vec2::ZERO);
+    }
+
+    #[test]
+    fn the_slideshow_fit_enlarges_to_the_nearer_edge() {
+        assert_eq!(fit_size_upscaled(vec2(500.0, 200.0), AREA), vec2(1000.0, 400.0));
+        assert_eq!(fit_size_upscaled(vec2(300.0, 600.0), AREA), vec2(400.0, 800.0));
+        assert_eq!(fit_size_upscaled(vec2(2000.0, 800.0), AREA), vec2(1000.0, 400.0));
+        assert_eq!(fit_size_upscaled(vec2(0.0, 0.0), AREA), Vec2::ZERO);
     }
 
     #[test]

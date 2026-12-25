@@ -106,7 +106,8 @@ fn window_button(ui: &mut egui::Ui, glyph: WindowGlyph) -> egui::Response {
 /// compositor resize border, so the app starts the resize.
 /// Returns true if it started one.
 pub fn resize_edges(ctx: &egui::Context) -> bool {
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+    // A maximized or full-screen window has no edges to drag.
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) {
         return false;
     }
     const EDGE: f32 = 5.0;

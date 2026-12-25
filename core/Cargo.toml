@@ -31,7 +31,7 @@ little_exif = "0.6.23"
 # new crate version to compile.
 quick-xml = "0.37.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
-keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "windows-native"] }
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "windows-native", "apple-native"] }
 # ONNX runtime for the face detector/embedder: about
 # 5-11x faster than tract on both models, at the cost of
 # a native library. Windows and Linux load Microsoft's official build at run

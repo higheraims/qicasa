@@ -8,7 +8,7 @@
 <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg?style=flat-square"></a>
 <img alt="Written in Rust" src="https://img.shields.io/badge/rust-1.89%2B-orange.svg?logo=rust&style=flat-square">
 <img alt="egui 0.37" src="https://img.shields.io/badge/egui-0.37-6E4AFF.svg?style=flat-square">
-<img alt="Platform: Linux | Windows" src="https://img.shields.io/badge/platform-linux%20%7C%20windows-lightgrey.svg?style=flat-square">
+<img alt="Platform: Linux | Windows | macOS" src="https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-lightgrey.svg?style=flat-square">
 </p>
 
 A classic local photo manager built in Rust. Browse your photo folders as they are 

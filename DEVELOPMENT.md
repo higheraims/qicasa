@@ -11,7 +11,11 @@ How to set up a machine to build and run qicasa from source.
   libjpeg-turbo from source
 - Linux: `dbus` headers for the keyring crate and the file picker, and
   `fontconfig` headers for system fonts
-- macOS/Windows: not tested; the app is developed on Linux
+- macOS: the Xcode command line tools and `cmake` (Homebrew). `nasm` is not
+  needed on Apple Silicon, where libjpeg-turbo uses NEON instead. The release
+  workflow builds on Apple Silicon; nobody has run the app on a Mac yet
+- Windows: the app is developed on Linux; Windows builds come from the release
+  workflow
 
 Fedora:
 
@@ -96,6 +100,15 @@ On a Windows machine with Rust (MSVC target), Visual Studio Build Tools and
 Inno Setup 6, run `scripts\package-windows.ps1` (`-SkipBuild` reuses the
 existing build). It writes a zip and a setup exe to `dist\`.
 
+## macOS package
+
+On a Mac, `scripts/package-macos.sh` builds `qicasa.app` and zips it into
+`dist/qicasa-<version>-macos-<arch>.zip` (`--no-build` reuses the existing
+release build). It needs the models and GeoNames tables; ONNX Runtime is
+linked into the binary on macOS, so `fetch-onnxruntime.sh` is not needed. The
+app is signed ad hoc and not notarized, so a downloaded copy needs
+`xattr -dr com.apple.quarantine qicasa.app` before macOS will open it.
+
 ## Linux packages
 
 `scripts/package-linux.sh rpm` or `scripts/package-linux.sh deb` builds a
@@ -104,7 +117,19 @@ existing release build). Build each package on the release it is for: the
 binary needs that release's glibc or newer. It needs `rpm-build` or
 `dpkg-deb`, and the models, GeoNames tables and ONNX Runtime fetched as
 above. On a `v*` tag, `.github/workflows/release.yml` builds the Windows zip and
-installer, the Fedora 44 and 45 rpms and the Ubuntu 24.04 deb.
+installer, the Fedora 44 and 45 rpms, the Ubuntu 24.04 deb and the macOS app
+for Apple Silicon.
+
+## Releases
+
+Record each change that people using the app would notice under
+`## Unreleased` in `CHANGELOG.md`, in the commit that makes it.
+`scripts/release.sh vX.Y.Z` refuses to run while that section is empty and
+prints the commits since the last release to write it from. It renames the
+section to `## X.Y.Z - <date>` in the version bump commit. The release
+workflow uses that section, followed by the download notes, as the GitHub
+release text. To correct the notes after a release, edit the release on
+GitHub, or fix `CHANGELOG.md` and re-run the workflow for the tag.
 
 ## Verify Rust backend (no GUI needed)
 

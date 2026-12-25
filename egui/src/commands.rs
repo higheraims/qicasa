@@ -200,7 +200,8 @@ pub const PRIMARY: &[Binding] = &[
     bind(Command::ThumbSize(ThumbSize::Small), true, false, Key::Num1, Scope::Grid),
     bind(Command::ThumbSize(ThumbSize::Normal), true, false, Key::Num2, Scope::Grid),
     bind(Command::OpenViewer, true, false, Key::Num3, Scope::Grid),
-    bind(Command::Slideshow, true, false, Key::Num4, Scope::Grid),
+    // Global: from an open photo, Ctrl+4 turns the viewer into a slideshow on that photo.
+    bind(Command::Slideshow, true, false, Key::Num4, Scope::Global),
     bind(Command::ToggleStar, true, false, Key::Num8, Scope::Grid),
     bind(Command::Trash, false, false, Key::Delete, Scope::Grid),
     bind(Command::RotateCw, true, false, Key::R, Scope::Grid),
@@ -356,6 +357,8 @@ pub struct MenuCtx {
     pub tags_open: bool,
     /// The page showing has photos a slideshow could play.
     pub can_slideshow: bool,
+    /// The window is full screen (View > Full Screen, F11).
+    pub fullscreen: bool,
 }
 
 /// A library root as the import submenus list it.
@@ -452,6 +455,7 @@ impl MenuCtx {
             ThumbSize(t) => self.thumb == Some(t),
             HiddenPictures => self.show_hidden,
             ToggleTags => self.tags_open,
+            Fullscreen => self.fullscreen,
             _ => return None,
         })
     }
@@ -1038,6 +1042,24 @@ mod tests {
         assert!(matches!(c.avail(Command::RotateCw), Avail::Ok));
         assert!(matches!(c.avail(Command::Fullscreen), Avail::Ok));
         assert!(matches!(c.avail(Command::ToggleStar), Avail::Ok));
+    }
+
+    #[test]
+    fn ctrl_4_starts_a_slideshow_with_the_viewer_open() {
+        let ctx = egui::Context::default();
+        let mods = egui::Modifiers::COMMAND;
+        let press = egui::Event::Key { key: Key::Num4, physical_key: None, pressed: true, repeat: false, modifiers: mods };
+        ctx.begin_pass(egui::RawInput { events: vec![egui::Event::ModifiersChanged(mods), press], ..Default::default() });
+        // `grid_live` is false while the viewer is open.
+        assert_eq!(take_pressed(&ctx, false), Some(Command::Slideshow));
+        // The pass made the font atlas; nothing uploads it here.
+        ctx.end_pass().textures_delta.clear();
+    }
+
+    #[test]
+    fn full_screen_is_checked_while_the_window_is_full_screen() {
+        assert_eq!(MenuCtx::default().checked(Command::Fullscreen), Some(false));
+        assert_eq!(MenuCtx { fullscreen: true, ..MenuCtx::default() }.checked(Command::Fullscreen), Some(true));
     }
 
     #[test]

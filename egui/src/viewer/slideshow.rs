@@ -45,6 +45,10 @@ pub fn next_wrapping(at: usize, len: usize) -> usize {
     if len == 0 { 0 } else { (at + 1) % len }
 }
 
+/// Height of the bar's row: the Play disc, the tallest control. The row is this tall
+/// from the start, so every control is centred on the same line.
+const BAR_H: f32 = 44.0;
+
 pub struct Slideshow {
     pub playing: bool,
     pub bar_visible: bool,
@@ -183,6 +187,10 @@ impl Viewer {
         if advance {
             let to = next_wrapping(self.index, self.ids.len());
             self.go_to(lib, to as i64);
+            // This frame has already checked for a photo to show. A neighbour loaded
+            // ahead of time is ready at once, and no load finishing would wake the
+            // app, so ask for the frame that shows it.
+            ctx.request_repaint();
         }
         if let Some(wait) = wake {
             ctx.request_repaint_after(wait);
@@ -204,12 +212,18 @@ impl Viewer {
         if opacity > 0.01 {
             let writable = self.current_error().is_none();
             let starred = self.row.rating > 0;
+            let has_caption = self.row.caption.as_deref().is_some_and(|c| !c.is_empty());
             let at = Pos2::new(area.center().x, area.bottom() - 20.0);
             egui::Area::new(egui::Id::unique("slideshow_bar")).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(at).interactable(visible).show(ctx, |ui| {
                 ui.set_opacity(opacity);
                 egui::Frame::new().fill(Color32::from_rgba_unmultiplied(40, 40, 40, 204)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.horizontal(|ui| act = bar(ui, Bar { playing, starred, captions, interval, writable }));
+                    // Not `ui.horizontal`: its row starts one control high and grows, so
+                    // controls before the Play disc would be centred higher than those after.
+                    let size = Vec2::new(ui.available_size_before_wrap().x, BAR_H);
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        act = bar(ui, Bar { playing, starred, captions, has_caption, interval, writable });
+                    });
                 });
             });
         }
@@ -271,6 +285,8 @@ struct Bar {
     playing: bool,
     starred: bool,
     captions: bool,
+    /// The photo on screen has a caption to show.
+    has_caption: bool,
     interval: u32,
     writable: bool,
 }
@@ -347,14 +363,26 @@ fn bar(ui: &mut egui::Ui, b: Bar) -> Act {
     }) {
         act = Act::Star;
     }
-    // Captions: a speech bubble, with a green tick while on.
-    if tool(ui, Vec2::new(36.0, 32.0), true, if b.captions { "Hide captions" } else { "Show captions" }, |p, r, c| {
+    // Captions: a speech bubble, filled while captions are on and an outline while
+    // off. It is dimmed on a photo with no caption, where the switch shows nothing,
+    // but it still works.
+    let tip = match (b.captions, b.has_caption) {
+        (true, true) => "Hide captions",
+        (false, true) => "Show captions",
+        (true, false) => "Hide captions (this photo has none)",
+        (false, false) => "Show captions (this photo has none)",
+    };
+    if tool(ui, Vec2::new(36.0, 32.0), true, tip, |p, r, c| {
+        let c = if b.has_caption { c } else { c.gamma_multiply(0.35) };
         let m = r.center();
         let body = Rect::from_center_size(m + Vec2::new(0.0, -1.0), Vec2::new(18.0, 13.0));
-        p.rect_stroke(body, CornerRadius::same(3), Stroke::new(1.4, c), egui::StrokeKind::Inside);
-        p.add(egui::Shape::closed_line(vec![Pos2::new(m.x - 4.0, body.bottom()), Pos2::new(m.x - 6.0, body.bottom() + 4.0), Pos2::new(m.x, body.bottom())], Stroke::new(1.4, c)));
+        let tail = vec![Pos2::new(m.x - 4.0, body.bottom()), Pos2::new(m.x - 6.0, body.bottom() + 4.0), Pos2::new(m.x, body.bottom())];
         if b.captions {
-            p.text(r.right_bottom() - Vec2::new(4.0, 3.0), Align2::RIGHT_BOTTOM, "\u{2713}", FontId::proportional(10.0), Color32::from_rgb(0x4c, 0xaf, 0x50));
+            p.rect_filled(body, CornerRadius::same(3), c);
+            p.add(egui::Shape::convex_polygon(tail, c, Stroke::NONE));
+        } else {
+            p.rect_stroke(body, CornerRadius::same(3), Stroke::new(1.4, c), egui::StrokeKind::Inside);
+            p.add(egui::Shape::closed_line(tail, Stroke::new(1.4, c)));
         }
     }) {
         act = Act::Captions;

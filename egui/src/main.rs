@@ -128,14 +128,22 @@ fn main() {
 }
 
 /// The platform's per-app data and cache folders: `APP_IDENTIFIER` under the XDG
-/// directories, or `qicasa` under `%APPDATA%` (data) and `%LOCALAPPDATA%` (cache) on Windows.
+/// directories, under `~/Library/Application Support` (data) and `~/Library/Caches`
+/// (cache) on macOS, or `qicasa` under `%APPDATA%` (data) and `%LOCALAPPDATA%` (cache)
+/// on Windows.
 fn library_dirs() -> Option<(PathBuf, PathBuf)> {
     #[cfg(windows)]
     let (default_data, default_cache) = {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("qicasa"));
         (var("APPDATA"), var("LOCALAPPDATA"))
     };
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    let (default_data, default_cache) = {
+        let library = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library"));
+        let under = |dir: &str| library.as_ref().map(|l| l.join(dir).join(APP_IDENTIFIER));
+        (under("Application Support"), under("Caches"))
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
     let (default_data, default_cache) = {
         let xdg = |var: &str, fallback: &str| -> Option<PathBuf> {
             std::env::var_os(var)

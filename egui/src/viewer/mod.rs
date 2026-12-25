@@ -41,7 +41,7 @@ use geometry::straighten_scale;
 use tools::{paint_photo, CropMode, RedeyeMode, RetouchMode, TextDefaults, TextMode, TiltMode};
 use images::{key_of, Images, Key as RenderKey, LoadError};
 use tune::Previews;
-use zoom::{fit_size, wrap_rect, ZoomPan, KEY_STEP};
+use zoom::{fit_size, fit_size_upscaled, wrap_rect, ZoomPan, KEY_STEP};
 
 /// How many photos on each side of the current one are decoded ahead. The
 /// viewer warms one on each side; a decoded neighbour costs one texture.
@@ -279,6 +279,11 @@ impl Viewer {
             menu_pick: None,
             slideshow: None,
         }
+    }
+
+    /// A slideshow is running: the app hides its title bar and goes full screen.
+    pub fn in_slideshow(&self) -> bool {
+        self.slideshow.is_some()
     }
 
     /// The photo to put the grid's selection on once the viewer has closed.
@@ -800,10 +805,11 @@ impl Viewer {
     }
 
     /// The box that zoom and pan are relative to: the fitted photo, or the whole
-    /// area when two panes share it.
+    /// area when two panes share it. A slideshow enlarges the photo to the screen.
     fn layer_wrap(&self, size: Vec2, area: Vec2, compare: CompareMode) -> Rect {
         if compare == CompareMode::A {
-            wrap_rect(fit_size(size, area), area)
+            let fit = if self.slideshow.is_some() { fit_size_upscaled(size, area) } else { fit_size(size, area) };
+            wrap_rect(fit, area)
         } else {
             Rect::from_min_size(Pos2::ZERO, area)
         }

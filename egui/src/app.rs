@@ -199,6 +199,11 @@ pub struct App {
     raise: Option<Arc<AtomicBool>>,
     /// A move or resize was handed to the compositor last frame; see `chrome::release_after_handoff`.
     handed_off: bool,
+    /// While a slideshow runs: whether the window was already full screen when it
+    /// started, so ending the show puts it back as it was.
+    before_slideshow: Option<bool>,
+    /// The window was full screen at the start of this frame, for the View menu's check mark.
+    fullscreen: bool,
 }
 
 impl App {
@@ -279,6 +284,8 @@ impl App {
             menu_keys: MenuKeys::default(),
             raise: None,
             handed_off: false,
+            before_slideshow: None,
+            fullscreen: false,
         }
     }
 
@@ -713,6 +720,7 @@ impl App {
     fn app_ctx(&self) -> MenuCtx {
         MenuCtx {
             viewer_open: self.viewer.is_some(),
+            fullscreen: self.fullscreen,
             can_undo_rotate: self.history.can_undo(),
             can_redo_rotate: self.history.can_redo(),
             library_page: self.page == Page::Library,
@@ -1534,6 +1542,7 @@ impl eframe::App for App {
         let t0 = Instant::now();
         self.frame += 1;
         let ctx = ui.ctx().clone();
+        self.fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
 
         self.lib.poll(&ctx);
         let changed = self.lib.take_invalidated();
@@ -1627,10 +1636,31 @@ impl eframe::App for App {
         let mut picked = None;
         let mut shown = search::Shown::default();
         let search_enabled = self.viewer.is_none();
-        egui::Panel::top("titlebar")
-            .exact_size(36.0)
-            .frame(egui::Frame::new().fill(BG_HEADER).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::symmetric(12, 0)))
-            .show(ui, |ui| self.handed_off |= chrome::title_bar(ui, |ui| picked = menu_bar(ui, &defs, &mut self.menu_keys), |ui| shown = self.search.show(ui, search_enabled)));
+        // A slideshow takes the whole screen: the window goes full screen and the title
+        // bar goes. When the show ends the window returns to how it was.
+        let in_slideshow = self.viewer.as_ref().is_some_and(Viewer::in_slideshow);
+        match (in_slideshow, self.before_slideshow) {
+            (true, None) => {
+                let was = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                self.before_slideshow = Some(was);
+                if !was {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                }
+            }
+            (false, Some(was)) => {
+                self.before_slideshow = None;
+                if !was {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+            }
+            _ => {}
+        }
+        if !in_slideshow {
+            egui::Panel::top("titlebar")
+                .exact_size(36.0)
+                .frame(egui::Frame::new().fill(BG_HEADER).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::symmetric(12, 0)))
+                .show(ui, |ui| self.handed_off |= chrome::title_bar(ui, |ui| picked = menu_bar(ui, &defs, &mut self.menu_keys), |ui| shown = self.search.show(ui, search_enabled)));
+        }
         if let Some(cmd) = picked {
             self.dispatch(&ctx, cmd, None, None);
         }
@@ -1646,7 +1676,7 @@ impl eframe::App for App {
         // The viewer's right-click menu is the grid's, over the viewer's photo.
         let viewer_menu = if self.viewer.is_some() { commands::photo_context(&self.menu_ctx()) } else { Vec::new() };
         if let Some(viewer) = self.viewer.as_mut() {
-            // The viewer covers everything under the title bar.
+            // The viewer covers everything under the title bar, or the whole screen in a slideshow.
             viewer.show(ui, &mut self.lib, &viewer_menu);
             let viewer_pick = viewer.take_menu_pick().map(|cmd| (cmd, viewer.current().id));
             // The info panel's "Adjust..." link opens the same dialog as the menu item.

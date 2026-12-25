@@ -10,11 +10,14 @@
 //! On Windows a file is selected with `explorer /select,<path>` and a folder is
 //! opened with `explorer <path>`. Explorer's exit code is unreliable (it is often
 //! 1 on success), so it is never treated as a failure; only failing to start it is.
+//!
+//! On macOS a file is selected in Finder with `open -R <path>` and a folder is
+//! opened with `open <path>`.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 /// `file://` URI for an absolute path: everything but unreserved characters and `/` is %-encoded.
 pub fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -29,7 +32,7 @@ pub fn file_uri(path: &Path) -> String {
     out
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 /// The `dbus-send` arguments that ask the file manager to select `path`.
 pub fn show_items_args(path: &Path) -> Vec<String> {
     vec![
@@ -74,8 +77,16 @@ pub fn reveal_file(path: &Path) {
     }
 }
 
+/// Select `path` in Finder. Blocks until the command has run; call it off the UI thread.
+#[cfg(target_os = "macos")]
+pub fn reveal_file(path: &Path) {
+    if !run("open", &["-R".to_owned(), path.to_string_lossy().into_owned()]) {
+        eprintln!("[egui] Finder could not show {}", path.display());
+    }
+}
+
 /// Select `path` in the file manager. Blocks until the command has run; call it off the UI thread.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn reveal_file(path: &Path) {
     if run("dbus-send", &show_items_args(path)) {
         return;
@@ -88,7 +99,13 @@ pub fn reveal_file(path: &Path) {
 
 /// Open a folder in the default file manager.
 pub fn open_folder(path: &Path) {
-    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
     if !run(program, &[path.to_string_lossy().into_owned()]) {
         eprintln!("[egui] could not open {}", path.display());
     }
@@ -96,17 +113,17 @@ pub fn open_folder(path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn uris_encode_what_a_path_may_contain() {
         assert_eq!(file_uri(Path::new("/a/b c/d#1.jpg")), "file:///a/b%20c/d%231.jpg");
         assert_eq!(file_uri(Path::new("/x/\u{e9}.jpg")), "file:///x/%C3%A9.jpg");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn show_items_names_the_method_and_the_file() {
         let args = show_items_args(Path::new("/p/a.jpg"));

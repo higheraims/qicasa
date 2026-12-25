@@ -1,4 +1,5 @@
-# Builds the release packages (Windows zip and installer, Fedora rpms, Ubuntu deb)
+# Builds the release packages (Windows zip and installer, Fedora rpms, Ubuntu deb,
+# macOS app for Apple Silicon)
 # on a v* tag and publishes them as a GitHub release. A manual run builds only and
 # keeps the files as artifacts.
 name: release
@@ -13,9 +14,14 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
-  RELEASE_NOTES: >-
-    Windows: zip or installer, unsigned, so SmartScreen warns on first run.
-    Linux: .rpm for Fedora 44 and 45, .deb for Ubuntu 24.04.
+  # Goes under the version's CHANGELOG.md entry in the release notes.
+  DOWNLOAD_NOTES: |
+    ### Downloads
+    - Windows: zip or installer. Unsigned, so SmartScreen warns on first run.
+    - Linux: .rpm for Fedora 44 and 45, .deb for Ubuntu 24.04.
+    - macOS: zipped app for Apple Silicon (M1 and later), not notarized. After
+      unzipping, run `xattr -dr com.apple.quarantine qicasa.app` once or macOS
+      will not open it.
 
 jobs:
   windows:
@@ -127,17 +133,78 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  macos:
+    if: github.server_url == 'https://github.com'
+    # macos-15 runs on Apple Silicon, so the build is native arm64.
+    runs-on: macos-15
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      # No ONNX Runtime fetch: on macOS ort links its own build in at compile time.
+      - name: Build inputs (face models, GeoNames)
+        run: |
+          scripts/fetch-models.sh
+          scripts/fetch-geonames.sh
+
+      - name: Test
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Package
+        run: scripts/package-macos.sh
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: macos
+          path: dist/qicasa-*-macos-arm64.zip
+          if-no-files-found: error
+          retention-days: 30
+
   github-release:
-    if: github.server_url == 'https://github.com' && startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    # Publishes when Windows and Linux built, even if macOS failed: the macOS job is
+    # new, and its files can be added by re-running it, which replaces the assets.
+    if: >-
+      !cancelled() && github.server_url == 'https://github.com'
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.windows.result == 'success' && needs.linux.result == 'success'
+    needs: [windows, linux, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@v7
         with:
           path: release
           merge-multiple: true
+
+      # The notes are the tag's "## X.Y.Z - date" section of CHANGELOG.md, then the
+      # download notes. A tag with no section still publishes, with a warning.
+      - name: Release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v head="## ${TAG#v} " '
+            index($0, head) == 1 {f=1; next}
+            /^## / && f {exit}
+            f' CHANGELOG.md | sed -e '/./,$!d' > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::warning::CHANGELOG.md has no section for ${TAG#v}"
+          else
+            echo >> notes.md
+          fi
+          printf '%s' "$DOWNLOAD_NOTES" >> notes.md
+          cat notes.md
 
       - name: GitHub release
         env:
@@ -146,10 +213,11 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           ls -l release
-          # A re-run replaces the assets of a release that already exists.
+          # A re-run replaces the assets and notes of a release that already exists.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release/* --clobber
+            gh release edit "$TAG" --notes-file notes.md
           else
             gh release create "$TAG" release/* --verify-tag \
-              --title "qicasa ${TAG#v}" --notes "$RELEASE_NOTES"
+              --title "qicasa ${TAG#v}" --notes-file notes.md
           fi
