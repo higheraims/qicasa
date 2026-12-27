@@ -97,6 +97,7 @@ pub enum Command {
     ContactSheetAlbum(AlbumKey),
     // Help
     Shortcuts,
+    CheckForUpdates,
     About,
 }
 
@@ -108,7 +109,7 @@ impl Command {
         match self {
             Exit | Trash | UndoRotate | RedoRotate | SelectAll | SelectStarred | InvertSelection | ClearSelection | OpenViewer | ShowPlaces
             | FolderView(_) | FlatSort(_) | DateByDay(_) | DateOldestFirst(_) | ReverseSort | ThumbSize(_) | Fullscreen | RescanFolder | ToggleStar | RotateCw | RotateCcw | ShowOnMap
-            | UndoAllEdits | RescanAll | Recluster | Shortcuts | About | MoveToNewFolder | Rename | ShowInFileManager | CopyEffects | PasteEffects
+            | UndoAllEdits | RescanAll | Recluster | Shortcuts | CheckForUpdates | About | MoveToNewFolder | Rename | ShowInFileManager | CopyEffects | PasteEffects
             | HiddenPictures | Caption(_) | EditDescription | FolderProperties | HideFolder | ShowFolderInFileManager | RemoveFolder | SetCaption
             | AdjustDate | HidePhoto | SplitFolder | AddFolder | FolderManager | ImportPicasa(_) | ImportXmpFaces(_) | Settings | NewAlbum | ToggleTags
             | AddToAlbum(_) | AddToNewAlbum | RemoveFromAlbum | RenameAlbum(_) | DeleteAlbum(_) | Export | ExportAlbum(_) | ContactSheet | ContactSheetAlbum(_) | Slideshow => true,
@@ -126,7 +127,7 @@ impl Command {
             RotateCw, RotateCcw, SetCaption, AddToAlbum(AlbumKey(1)), AddToNewAlbum, RemoveFromAlbum, RenameAlbum(AlbumKey(1)), DeleteAlbum(AlbumKey(1)),
             ExportAlbum(AlbumKey(1)), ContactSheetAlbum(AlbumKey(1)), AdjustDate, ShowOnMap, HidePhoto, UndoAllEdits, SplitFolder, FolderManager, RescanAll,
             ImportPicasa(Target::All), ImportPicasa(Target::Root(1)), ImportXmpFaces(Target::All), ImportXmpFaces(Target::Root(1)), Recluster, Settings,
-            Shortcuts, About, ThumbSize(self::ThumbSize::Small), ThumbSize(self::ThumbSize::Normal),
+            Shortcuts, CheckForUpdates, About, ThumbSize(self::ThumbSize::Small), ThumbSize(self::ThumbSize::Normal),
         ];
         v.extend([ThumbCaption::None, ThumbCaption::Filename, ThumbCaption::Caption, ThumbCaption::Tags, ThumbCaption::Resolution].map(Caption));
         v.extend([crate::order::FolderView::Tree, crate::order::FolderView::Flat, crate::order::FolderView::Date].map(Command::FolderView));
@@ -159,6 +160,7 @@ pub fn parse_smoke(spec: &str) -> Option<Command> {
         "FolderManager" => Command::FolderManager,
         "Settings" => Command::Settings,
         "About" => Command::About,
+        "CheckForUpdates" => Command::CheckForUpdates,
         "RescanAll" => Command::RescanAll,
         "Export" => Command::Export,
         "Slideshow" => Command::Slideshow,
@@ -768,7 +770,12 @@ pub fn menus(c: &MenuCtx) -> Vec<MenuDef> {
         },
         MenuDef {
             title: "Help",
-            entries: tidy(vec![item(c, Command::Shortcuts, "Keyboard Shortcuts"), Entry::Sep, item(c, Command::About, "About qicasa")]),
+            entries: tidy(vec![
+                item(c, Command::Shortcuts, "Keyboard Shortcuts"),
+                Entry::Sep,
+                item(c, Command::CheckForUpdates, "Check for Updates\u{2026}"),
+                item(c, Command::About, "About qicasa"),
+            ]),
         },
     ]
 }

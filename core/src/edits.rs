@@ -82,6 +82,11 @@ pub enum EditOp {
     /// (normalised), `size` is the line height as a fraction of the image
     /// height. Whole-state list like `Retouch`; dimension-preserving.
     Text { items: Vec<TextItem> },
+    /// A video's trim: play from `in_ms` to `out_ms`, both from the start of
+    /// the file, `0 <= in_ms < out_ms`. Nothing is re-encoded; playback and the
+    /// poster frame read it. At most one per log, set by `push_trim`. Images
+    /// never carry it, and rendering skips it.
+    Trim { in_ms: i64, out_ms: i64 },
     Unknown(Value),
 }
 
@@ -206,6 +211,13 @@ struct RedeyeFields {
     rects: Vec<RedeyeRect>,
 }
 
+/// Shape used only to recognise a well-formed trim op during deserialize.
+#[derive(Deserialize)]
+struct TrimFields {
+    in_ms: i64,
+    out_ms: i64,
+}
+
 /// Shape used only to recognise a well-formed tune op during deserialize.
 #[derive(Deserialize)]
 struct TuneFields {
@@ -266,6 +278,9 @@ impl Serialize for EditOp {
                     m.insert("radius".into(), serde_json::json!(r));
                 }
                 Value::Object(m).serialize(serializer)
+            }
+            EditOp::Trim { in_ms, out_ms } => {
+                serde_json::json!({ "op": "trim", "in_ms": in_ms, "out_ms": out_ms }).serialize(serializer)
             }
             EditOp::Unknown(v) => v.serialize(serializer),
         }
@@ -343,6 +358,13 @@ impl<'de> Deserialize<'de> for EditOp {
             Some("text") => {
                 if let Ok(f) = serde_json::from_value::<TextFields>(value.clone()) {
                     return Ok(EditOp::Text { items: f.items });
+                }
+            }
+            Some("trim") => {
+                if let Ok(f) = serde_json::from_value::<TrimFields>(value.clone()) {
+                    if 0 <= f.in_ms && f.in_ms < f.out_ms {
+                        return Ok(EditOp::Trim { in_ms: f.in_ms, out_ms: f.out_ms });
+                    }
                 }
             }
             Some("effect") => {
@@ -569,6 +591,23 @@ pub fn push_enhance(ops: &mut Vec<EditOp>) {
 /// Pop the last op off the list, whatever kind it is (undo). A no-op on an
 /// already-empty list, same "still succeeds" contract as the `undo_edit` command
 /// built on top of it.
+/// Set a video's trim, replacing any earlier one; `None` removes it. A trim
+/// that is not `0 <= in < out` is dropped rather than stored.
+pub fn push_trim(ops: &mut Vec<EditOp>, trim: Option<(i64, i64)>) {
+    ops.retain(|op| !matches!(op, EditOp::Trim { .. }));
+    if let Some((in_ms, out_ms)) = trim.filter(|(i, o)| 0 <= *i && i < o) {
+        ops.push(EditOp::Trim { in_ms, out_ms });
+    }
+}
+
+/// The trim in a log, if any.
+pub fn trim_of(ops: &[EditOp]) -> Option<(i64, i64)> {
+    ops.iter().find_map(|op| match op {
+        EditOp::Trim { in_ms, out_ms } => Some((*in_ms, *out_ms)),
+        _ => None,
+    })
+}
+
 pub fn pop_last(ops: &mut Vec<EditOp>) {
     ops.pop();
 }
@@ -726,7 +765,7 @@ fn apply_ops(mut img: DynamicImage, ops: &[EditOp]) -> DynamicImage {
             }
             EditOp::Retouch { strokes } => apply_retouch(img, strokes),
             EditOp::Text { items } => apply_text(img, items),
-            EditOp::Unknown(_) => img,
+            EditOp::Trim { .. } | EditOp::Unknown(_) => img,
         };
     }
     img
@@ -2025,6 +2064,26 @@ mod tests {
     }
 
     // ── pop_last (undo pops whatever op is trailing) ───────────────
+
+    #[test]
+    fn trim_round_trips_and_replaces_itself() {
+        let mut ops = Vec::new();
+        push_trim(&mut ops, Some((1500, 4000)));
+        push_trim(&mut ops, Some((500, 2500)));
+        assert_eq!(ops, vec![EditOp::Trim { in_ms: 500, out_ms: 2500 }]);
+        let json = serde_json::to_string(&ops).unwrap();
+        assert_eq!(json, r#"[{"in_ms":500,"op":"trim","out_ms":2500}]"#);
+        assert_eq!(serde_json::from_str::<Vec<EditOp>>(&json).unwrap(), ops);
+        assert_eq!(trim_of(&ops), Some((500, 2500)));
+        // A backwards trim is neither stored nor read as one.
+        push_trim(&mut ops, Some((3000, 1000)));
+        assert!(ops.is_empty());
+        let bad: EditOp = serde_json::from_str(r#"{"op":"trim","in_ms":900,"out_ms":100}"#).unwrap();
+        assert!(matches!(bad, EditOp::Unknown(_)));
+        push_trim(&mut ops, Some((0, 10)));
+        push_trim(&mut ops, None);
+        assert_eq!(trim_of(&ops), None);
+    }
 
     #[test]
     fn pop_last_removes_the_trailing_op() {

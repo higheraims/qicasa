@@ -58,7 +58,7 @@ impl Auto {
 }
 
 /// What the library page can show instead of a folder: one of these (an album, an auto
-/// album or a tag, never more than one at once), or the matches of a search.
+/// album or a tag, never more than one at once).
 #[derive(Clone, Debug)]
 pub enum Source {
     Album { id: String, name: String },
@@ -66,8 +66,6 @@ pub enum Source {
     Tag(String),
     /// A nearest-city group of the sidebar's Places collection.
     Place(String),
-    /// The header search box's matches.
-    Search(crate::search::Spec),
 }
 
 impl Source {
@@ -78,7 +76,6 @@ impl Source {
             (Source::Auto(a), Source::Auto(b)) => a == b,
             (Source::Tag(a), Source::Tag(b)) => a.to_lowercase() == b.to_lowercase(),
             (Source::Place(a), Source::Place(b)) => a == b,
-            (Source::Search(a), Source::Search(b)) => a == b,
             _ => false,
         }
     }
@@ -86,7 +83,7 @@ impl Source {
     /// The bar over an auto album or tag page; an album page has none.
     pub fn title(&self) -> Option<String> {
         match self {
-            Source::Album { .. } | Source::Search(_) => None,
+            Source::Album { .. } => None,
             Source::Auto(a) => Some(a.label().to_owned()),
             Source::Tag(t) => Some(format!("Tag: {t}")),
             Source::Place(p) => Some(format!("Place: {p}")),
@@ -107,7 +104,6 @@ impl Source {
             Source::Auto(a) => format!("auto:{}", a.label()),
             Source::Tag(t) => format!("tag:{t}"),
             Source::Place(p) => format!("place:{p}"),
-            Source::Search(s) => format!("search:text={:?},star={},loc={},from={:?},to={:?},scope={:?}", s.text, s.min_rating.is_some(), s.has_location, s.date_from, s.date_to, s.folder_prefix),
         }
     }
 }
@@ -240,16 +236,6 @@ mod tests {
         assert!(Source::Tag("Beach".into()).is(&Source::Tag("beach".into())));
         assert!(!Source::Auto(Auto::Starred).is(&Source::Auto(Auto::Recent)));
         assert!(!a.is(&Source::Tag("1".into())));
-    }
-
-    #[test]
-    fn a_search_is_the_same_page_only_for_the_same_query() {
-        let a = crate::search::Spec { text: Some("x".into()), ..Default::default() };
-        let b = crate::search::Spec { text: Some("y".into()), ..Default::default() };
-        assert!(Source::Search(a.clone()).is(&Source::Search(a.clone())));
-        assert!(!Source::Search(a.clone()).is(&Source::Search(b)));
-        assert!(!Source::Search(a.clone()).is(&Source::Tag("x".into())));
-        assert_eq!(Source::Search(a).title(), None);
     }
 
     #[test]

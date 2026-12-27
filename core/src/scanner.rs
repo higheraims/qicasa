@@ -1514,6 +1514,14 @@ fn generate_video_thumbnail(path: &Path, hash: &str, duration_ms: Option<i64>, c
     }
 }
 
+/// The grid thumbnail of a trimmed video: a frame at its in-point, at the
+/// edited-cache path for `digest`, which the grid prefers over the plain poster.
+pub(crate) fn write_trimmed_poster(path: &Path, hash: &str, digest: &str, in_ms: i64, cache_dir: &Path) -> Result<(), String> {
+    let img = crate::video::poster(path, in_ms, QUALITY_MIN_EDGE).map_err(|e| e.to_string())?;
+    let jpeg = thumbnails::encode_thumbnail(&img, THUMB_SIZE).map_err(|e| e.to_string())?;
+    thumbnails::write_cache(&thumbnails::edited_cache_path(cache_dir, hash, THUMB_SIZE, digest), &jpeg).map_err(|e| e.to_string())
+}
+
 // ── Thumbnail generation (quality pass) ──────────────────────────────────────
 
 /// Generate a quality thumbnail for `bytes`.  Uses turbojpeg with DCT scaling

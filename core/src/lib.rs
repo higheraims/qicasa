@@ -25,6 +25,7 @@ pub mod sidecar;
 pub mod state;
 pub mod thumbnails;
 pub mod types;
+pub mod updates;
 pub mod video;
 pub mod watcher;
 

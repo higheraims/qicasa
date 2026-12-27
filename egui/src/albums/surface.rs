@@ -127,11 +127,6 @@ impl SurfacePage {
         self.fetch(lib, ctx);
     }
 
-    /// Read the page's photos again, keeping the selection and scroll (a search after the viewer closes).
-    pub fn refresh(&mut self, lib: &Library, ctx: &egui::Context) {
-        self.fetch(lib, ctx);
-    }
-
     /// An album was renamed: the page keeps its photos and takes the new name.
     pub fn renamed(&mut self, name: &str) {
         if let Some(Source::Album { name: n, .. }) = self.source.as_mut() {
@@ -150,7 +145,6 @@ impl SurfacePage {
                 Source::Auto(a) => api::library::search_files(&state, a.filter()).map(plain),
                 Source::Tag(t) => api::library::search_files(&state, SearchFilter { tag: Some(t.clone()), ..SearchFilter::default() }).map(plain),
                 Source::Place(p) => api::places::list_files_in_place(&state, p.clone()).map(plain),
-                Source::Search(spec) => api::library::search_files(&state, spec.filter()).map(plain),
             };
             if let Err(e) = &result {
                 eprintln!("[egui] reading the page failed: {e}");
@@ -182,7 +176,7 @@ impl SurfacePage {
             Source::Tag(_) => self.seen.tags != lib.tags_version,
             // A search follows a write the way an auto album does: a star or caption can change what matches.
             // A place's photos change when a location is written, which patches the library the same way.
-            Source::Auto(_) | Source::Search(_) | Source::Place(_) => self.seen.auto != lib.auto_version,
+            Source::Auto(_) | Source::Place(_) => self.seen.auto != lib.auto_version,
         };
         self.seen.albums = lib.albums_events;
         self.seen.tags = lib.tags_version;

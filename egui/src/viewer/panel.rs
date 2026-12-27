@@ -42,12 +42,14 @@ impl Viewer {
             }
             ui.add_space(SECTION_GAP - 6.0);
 
-            // A video takes none of the image edits and has no histogram.
+            // A video takes only a trim: none of the image edits, and no histogram.
             let is_video = self.video.is_some();
-            if !is_video {
+            if is_video {
+                self.trim_tools(ui, writable);
+            } else {
                 self.edit_tools(ui, writable);
-                ui.add_space(SECTION_GAP - 6.0);
             }
+            ui.add_space(SECTION_GAP - 6.0);
 
             self.caption_box(ui, lib, writable && !self.editing());
             ui.add_space(SECTION_GAP - 6.0);
@@ -57,7 +59,7 @@ impl Viewer {
                 ui.add_space(SECTION_GAP - 6.0);
             }
 
-            let video_details = is_video.then(|| video_details(&self.row));
+            let video_details = is_video.then(|| video_details(&self.row, self.video.as_ref().and_then(|p| p.trim())));
             section_heading(ui, if is_video { "DETAILS" } else { "EXIF" });
             let clicks = exif_rows(ui, &self.row, video_details.as_ref().or(self.exif.as_ref().filter(|e| e.id == self.row.id)));
             if let Some((lat, lon)) = clicks.show_on_map {
@@ -83,6 +85,27 @@ impl Viewer {
             } else {
                 self.closing = true;
             }
+        }
+    }
+
+    /// A video's Trim button, and Undo Trim once it has one.
+    fn trim_tools(&mut self, ui: &mut egui::Ui, writable: bool) {
+        let Some(player) = self.video.as_ref() else { return };
+        let free = writable && player.ready() && !player.trimming();
+        let trimmed = player.trim().is_some();
+        let (mut begin, mut undo) = (false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            begin = mode_button(ui, "Trim", free).on_hover_text("Choose where the video starts and ends. The file is not changed.").clicked();
+            undo = small_button(ui, "Undo trim", free && trimmed).on_hover_text("Play the whole video again").clicked();
+        });
+        if begin {
+            if let Some(player) = self.video.as_mut() {
+                player.begin_trim();
+            }
+        }
+        if undo {
+            self.save_trim(None);
         }
     }
 
@@ -351,13 +374,17 @@ fn rows(row: &FileRow, exif: &ExifInfo, place: Option<&str>) -> Vec<(String, Val
 }
 
 /// A video's rows, from what the scan read with ffprobe: the file itself is not read again.
-fn video_details(row: &FileRow) -> ExifData {
+fn video_details(row: &FileRow, trim: Option<(i64, i64)>) -> ExifData {
     let mut other = Vec::new();
     if let (Some(w), Some(h)) = (row.width, row.height) {
         other.push(("Dimensions".to_owned(), format!("{w} \u{d7} {h}")));
     }
     if let Some(d) = row.duration_ms {
-        other.push(("Length".to_owned(), crate::style::format_duration(d)));
+        let text = match trim {
+            Some((i, o)) => format!("{}, trimmed to {}", crate::style::format_duration(d), crate::style::format_duration(o.min(d) - i)),
+            None => crate::style::format_duration(d),
+        };
+        other.push(("Length".to_owned(), text));
     }
     let info = ExifInfo {
         make: None,

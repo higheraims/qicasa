@@ -40,6 +40,16 @@ pub fn export_text(r: &ExportReport) -> String {
     if r.metadata_fallbacks > 0 {
         lines.push(format!("{} exported without embedded metadata.", plural(r.metadata_fallbacks, "photo", "photos")));
     }
+    if r.trimmed > 0 {
+        lines.push(format!(
+            "{} cut to {} trim without re-encoding. A cut can only start on a keyframe, so each may start a little before its trim, usually by less than 2 seconds.",
+            plural(r.trimmed, "trimmed video", "trimmed videos"),
+            if r.trimmed == 1 { "its" } else { "their" }
+        ));
+    }
+    if r.untrimmed > 0 {
+        lines.push(format!("{} could not be cut and {} exported whole.", plural(r.untrimmed, "trimmed video", "trimmed videos"), if r.untrimmed == 1 { "was" } else { "were" }));
+    }
     if r.skipped_missing > 0 {
         lines.push(format!("{} skipped -- not found in the library.", r.skipped_missing));
     }
@@ -66,7 +76,19 @@ mod tests {
     use super::*;
 
     fn report(copied: usize, rendered: usize, fallbacks: usize, failed: usize, missing: usize) -> ExportReport {
-        ExportReport { copied, rendered, metadata_fallbacks: fallbacks, failed, skipped_missing: missing }
+        ExportReport { copied, rendered, metadata_fallbacks: fallbacks, failed, skipped_missing: missing, ..ExportReport::default() }
+    }
+
+    #[test]
+    fn trimmed_videos_carry_the_keyframe_notice() {
+        let one = ExportReport { copied: 1, trimmed: 1, ..ExportReport::default() };
+        assert_eq!(
+            export_text(&one),
+            "Exported 1 photo.\n1 trimmed video cut to its trim without re-encoding. A cut can only start on a keyframe, so each may start a little before its trim, usually by less than 2 seconds."
+        );
+        let mixed = ExportReport { copied: 3, trimmed: 2, untrimmed: 1, ..ExportReport::default() };
+        assert!(export_text(&mixed).contains("2 trimmed videos cut to their trim"));
+        assert!(export_text(&mixed).ends_with("1 trimmed video could not be cut and was exported whole."));
     }
 
     #[test]

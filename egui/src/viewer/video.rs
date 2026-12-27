@@ -7,6 +7,9 @@
 //!
 //! A seek stops both streams and starts them again at the new time; there is no
 //! scrubbing through decoded frames.
+//!
+//! A trim (the `trim` op in the edit log) limits playback to its in and out
+//! points. Trim mode shows the whole clip with two handles to move them.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -18,6 +21,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, Vec2};
 use qicasa_core::playback::{fit, play_fps, AudioSamples, Frame, Next, VideoFrames};
 use qicasa_core::video::{self, Probe};
+use qicasa_core::AppState;
 
 // ── The audio output ────────────────────────────────────────────────────────
 
@@ -188,10 +192,30 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 // ── The player ──────────────────────────────────────────────────────────────
 
-/// What the open thread found: the file and its probe.
+/// What the open thread found: the file, its probe and its trim.
 struct Opened {
     path: PathBuf,
     probe: Probe,
+    trim: Option<(i64, i64)>,
+}
+
+/// The shortest trim; core refuses anything shorter.
+const MIN_TRIM_MS: i64 = qicasa_core::api::edits::MIN_TRIM_MS;
+
+/// The in and out points being set in trim mode, before Save.
+#[derive(Clone, Copy, Debug)]
+struct TrimEdit {
+    in_ms: i64,
+    out_ms: i64,
+}
+
+/// What the controls asked for this frame.
+#[derive(Default)]
+pub struct ControlsOut {
+    /// The pointer is over them, so a click there is not a click on the picture.
+    pub hovered: bool,
+    /// Trim mode's Save: the trim to store, `None` for the whole clip.
+    pub save: Option<Option<(i64, i64)>>,
 }
 
 enum State {
@@ -263,20 +287,88 @@ pub struct Player {
     muted: bool,
     /// Where the pointer is dragging the seek bar to, as a fraction.
     scrub: Option<f32>,
+    /// The saved trim.
+    trim: Option<(i64, i64)>,
+    /// Trim mode is open, with the points being set.
+    edit: Option<TrimEdit>,
 }
 
 impl Player {
     /// Start opening `path` for file `id`; it plays once it is open if `play`.
-    pub fn open(id: i64, path: PathBuf, play: bool) -> Player {
+    pub fn open(id: i64, path: PathBuf, play: bool, state: Arc<AppState>) -> Player {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let result = video::probe(&path).map(|probe| Opened { path, probe }).map_err(|e| e.to_string());
+            let trim = qicasa_core::api::edits::get_edits(&state, id).ok().and_then(|ops| qicasa_core::edits::trim_of(&ops));
+            let result = video::probe(&path).map(|probe| Opened { path, probe, trim }).map_err(|e| e.to_string());
             let _ = tx.send(result);
         });
-        Player { id, state: State::Opening(rx), texture: None, position_ms: 0, playing: play, ended: false, muted: false, scrub: None }
+        Player { id, state: State::Opening(rx), texture: None, position_ms: 0, playing: play, ended: false, muted: false, scrub: None, trim: None, edit: None }
     }
 
-    fn start(&mut self, opened: Opened, max: (u32, u32), at_ms: i64) {
+    /// Where playback may go: the trim, or the whole clip in trim mode or untrimmed.
+    fn bounds(&self) -> (i64, i64) {
+        let duration = self.duration_ms().unwrap_or(i64::MAX);
+        match (self.edit, self.trim) {
+            (None, Some((i, o))) => (i.min(duration), o.min(duration)),
+            _ => (0, duration),
+        }
+    }
+
+    /// The saved trim.
+    pub fn trim(&self) -> Option<(i64, i64)> {
+        self.trim
+    }
+
+    /// The trim is now `trim` (saved, or changed elsewhere). Leaves trim mode.
+    pub fn set_trim(&mut self, trim: Option<(i64, i64)>) {
+        self.trim = trim;
+        self.edit = None;
+        let (lo, hi) = self.bounds();
+        if !(lo..hi).contains(&self.position_ms) {
+            self.seek(lo);
+        }
+    }
+
+    pub fn trimming(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    pub fn ready(&self) -> bool {
+        matches!(self.state, State::Ready(_)) && self.duration_ms().is_some_and(|d| d > MIN_TRIM_MS)
+    }
+
+    /// Open trim mode on the saved trim, or the whole clip.
+    pub fn begin_trim(&mut self) {
+        let Some(duration) = self.duration_ms().filter(|_| self.ready()) else { return };
+        let (in_ms, out_ms) = self.trim.unwrap_or((0, duration));
+        self.edit = Some(TrimEdit { in_ms, out_ms: out_ms.min(duration) });
+    }
+
+    pub fn cancel_trim(&mut self) {
+        let trim = self.trim;
+        self.set_trim(trim);
+    }
+
+    /// Move the in point (`start`) or the out point to where the picture is.
+    pub fn trim_here(&mut self, start: bool) {
+        let at = self.position_ms;
+        let Some(e) = self.edit.as_mut() else { return };
+        if start {
+            e.in_ms = at.min(e.out_ms - MIN_TRIM_MS).max(0);
+        } else {
+            e.out_ms = at.max(e.in_ms + MIN_TRIM_MS);
+        }
+    }
+
+    /// Trim mode's Save, as the trim to store: `None` keeps the whole clip.
+    pub fn trim_to_save(&self) -> Option<Option<(i64, i64)>> {
+        let e = self.edit?;
+        let duration = self.duration_ms()?;
+        Some((e.in_ms > 0 || e.out_ms < duration).then_some((e.in_ms, e.out_ms)))
+    }
+
+    fn start(&mut self, opened: Opened, max: (u32, u32)) {
+        self.trim = opened.trim;
         let p = &opened.probe;
         let size = fit(p.width.unwrap_or(1280) as u32, p.height.unwrap_or(720) as u32, max.0, max.1);
         let mut playing = Box::new(Playing {
@@ -296,6 +388,8 @@ impl Player {
             wall_since: None,
             audio_ended_at: None,
         });
+        let at_ms = self.trim.map_or(0, |t| t.0);
+        self.position_ms = at_ms;
         match restart(&mut playing, at_ms) {
             Ok(()) => {
                 self.state = State::Ready(playing);
@@ -327,7 +421,7 @@ impl Player {
             State::Ready(_) => "ready",
             State::Failed(_) => "failed",
         };
-        format!("video={}:{state} at={} playing={} ended={} picture={}", self.id, self.position_ms, self.playing, self.ended, self.texture.is_some())
+        format!("video={}:{state} at={} playing={} ended={} picture={} trim={:?} editing={:?}", self.id, self.position_ms, self.playing, self.ended, self.texture.is_some(), self.trim, self.edit.map(|e| (e.in_ms, e.out_ms)))
     }
 
     pub fn duration_ms(&self) -> Option<i64> {
@@ -348,8 +442,8 @@ impl Player {
 
     pub fn set_playing(&mut self, play: bool) {
         if play && self.ended {
-            // Play at the end starts again from the beginning.
-            self.seek(0);
+            // Play at the end starts again from the beginning (of the trim).
+            self.seek(self.bounds().0);
         }
         self.playing = play;
         self.set_running(play);
@@ -386,8 +480,9 @@ impl Player {
 
     /// Jump to `ms`, keeping the play or pause state.
     pub fn seek(&mut self, ms: i64) {
+        let (lo, hi) = self.bounds();
         let State::Ready(p) = &mut self.state else { return };
-        let ms = ms.clamp(0, p.duration_ms.unwrap_or(i64::MAX).max(0));
+        let ms = ms.clamp(lo, hi.max(lo));
         self.ended = false;
         self.position_ms = ms;
         if let Err(e) = restart(p, ms) {
@@ -403,7 +498,7 @@ impl Player {
     pub fn update(&mut self, ctx: &egui::Context, max: (u32, u32)) {
         if let State::Opening(rx) = &self.state {
             match rx.try_recv() {
-                Ok(Ok(opened)) => self.start(opened, max, 0),
+                Ok(Ok(opened)) => self.start(opened, max),
                 Ok(Err(e)) => self.state = State::Failed(e),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(30));
@@ -435,8 +530,10 @@ impl Player {
             }
             latest = p.pending.take();
         }
-        let finished = p.video_done && p.pending.is_none() && p.audio_finished();
+        let mut finished = p.video_done && p.pending.is_none() && p.audio_finished();
         let next_pts = p.pending.as_ref().map(|f| f.pts_ms);
+        // A trimmed clip ends at its out point (trim mode plays the whole clip).
+        let out = self.trim.filter(|_| self.edit.is_none()).map(|t| t.1);
         if let Some(f) = latest {
             self.position_ms = f.pts_ms;
             let image = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
@@ -445,6 +542,7 @@ impl Player {
                 None => self.texture = Some(ctx.load_texture("video-frame", image, egui::TextureOptions::LINEAR)),
             }
         }
+        finished |= out.is_some_and(|out| self.position_ms >= out || (next_pts.is_none() && now >= out));
         if finished && !self.ended {
             self.ended = true;
             self.playing = false;
@@ -456,14 +554,15 @@ impl Player {
         }
     }
 
-    /// The seek bar and buttons along the bottom of `area`. Returns true when the pointer
-    /// is over them, so a click there is not taken for a click on the picture.
-    pub fn controls(&mut self, ui: &mut egui::Ui, area: Rect) -> bool {
-        let Some(duration) = self.duration_ms().filter(|d| *d > 0) else { return false };
+    /// The seek bar and buttons along the bottom of `area`, and in trim mode the
+    /// trim handles and the row of trim buttons above them.
+    pub fn controls(&mut self, ui: &mut egui::Ui, area: Rect) -> ControlsOut {
+        let mut out = ControlsOut::default();
+        let Some(duration) = self.duration_ms().filter(|d| *d > 0) else { return out };
         let bar = Rect::from_min_max(egui::pos2(area.left() + 24.0, area.bottom() - 56.0), egui::pos2(area.right() - 24.0, area.bottom() - 16.0));
         let painter = ui.painter_at(area);
         painter.rect_filled(bar, CornerRadius::same(8), Color32::from_rgba_unmultiplied(30, 30, 30, 210));
-        let mut hovered = ui.rect_contains_pointer(bar);
+        out.hovered = ui.rect_contains_pointer(bar);
 
         // Play / pause.
         let button = Rect::from_center_size(egui::pos2(bar.left() + 22.0, bar.center().y), Vec2::splat(28.0));
@@ -494,32 +593,105 @@ impl Player {
             self.toggle_mute();
         }
 
-        // Time, then the seek track between it and the mute button.
-        let shown_ms = self.scrub.map_or(self.position_ms, |f| (f as f64 * duration as f64) as i64);
-        let text = format!("{} / {}", crate::style::format_duration(shown_ms), crate::style::format_duration(duration));
+        // Time, then the seek track between it and the mute button. The track spans
+        // the trim, or the whole clip in trim mode or when there is none.
+        let (lo, hi) = self.bounds();
+        let span = (hi.min(duration) - lo).max(1);
+        let shown_ms = self.scrub.map_or(self.position_ms, |f| lo + (f as f64 * span as f64) as i64);
+        let text = format!("{} / {}", crate::style::format_duration(shown_ms - lo), crate::style::format_duration(span));
         let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
         let text_left = button.right() + 10.0;
         painter.galley(egui::pos2(text_left, bar.center().y - galley.size().y / 2.0), galley.clone(), Color32::WHITE);
         let track = Rect::from_min_max(egui::pos2(text_left + galley.size().x + 14.0, bar.center().y - 8.0), egui::pos2(mute.left() - 12.0, bar.center().y + 8.0));
-        if track.width() > 20.0 {
-            let resp = ui.interact(track, ui.scope_id().with("video_seek"), Sense::click_and_drag());
-            let frac_at = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0);
-            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.is_pointer_button_down_on()) {
-                self.scrub = Some(frac_at(p.x));
+        if track.width() <= 20.0 {
+            return out;
+        }
+        let x_of = |ms: i64| track.left() + track.width() * ((ms - lo) as f64 / span as f64).clamp(0.0, 1.0) as f32;
+        let ms_at = |x: f32| lo + (((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * span as f64) as i64;
+        let resp = ui.interact(track, ui.scope_id().with("video_seek"), Sense::click_and_drag());
+        if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.is_pointer_button_down_on()) {
+            self.scrub = Some(((p.x - track.left()) / track.width()).clamp(0.0, 1.0));
+        }
+        if resp.drag_stopped() || resp.clicked() {
+            let to = self.scrub.take().map(|f| lo + (f as f64 * span as f64) as i64).or_else(|| resp.interact_pointer_pos().map(|p| ms_at(p.x)));
+            if let Some(ms) = to {
+                self.seek(ms);
             }
-            if resp.drag_stopped() || resp.clicked() {
-                if let Some(f) = self.scrub.take().or_else(|| resp.interact_pointer_pos().map(|p| frac_at(p.x))) {
-                    self.seek((f as f64 * duration as f64) as i64);
+        }
+        let line = Rect::from_min_max(egui::pos2(track.left(), track.center().y - 2.0), egui::pos2(track.right(), track.center().y + 2.0));
+        painter.rect_filled(line, CornerRadius::same(2), Color32::from_white_alpha(60));
+        let head = x_of(shown_ms);
+        if let Some(e) = self.edit {
+            // The part kept, and dim ends for the parts cut.
+            let kept = Rect::from_min_max(egui::pos2(x_of(e.in_ms), track.top() + 2.0), egui::pos2(x_of(e.out_ms), track.bottom() - 2.0));
+            painter.rect_filled(kept, CornerRadius::same(2), crate::style::ACCENT_LIGHT.gamma_multiply(0.45));
+        } else {
+            painter.rect_filled(Rect::from_min_max(line.min, egui::pos2(head, line.bottom())), CornerRadius::same(2), crate::style::ACCENT_LIGHT);
+        }
+        painter.circle_filled(egui::pos2(head, track.center().y), if resp.hovered() || self.scrub.is_some() { 7.0 } else { 5.0 }, Color32::WHITE);
+        out.hovered |= resp.hovered();
+
+        if let Some(mut e) = self.edit {
+            // The two handles: drag to move a point; on release the picture goes there.
+            for start in [true, false] {
+                let ms = if start { e.in_ms } else { e.out_ms };
+                let r = Rect::from_center_size(egui::pos2(x_of(ms), track.center().y), Vec2::new(10.0, 26.0));
+                let h = ui.interact(r, ui.scope_id().with(("trim_handle", start)), Sense::drag());
+                if let Some(p) = h.interact_pointer_pos().filter(|_| h.dragged()) {
+                    let at = ms_at(p.x);
+                    if start {
+                        e.in_ms = at.min(e.out_ms - MIN_TRIM_MS).max(0);
+                    } else {
+                        e.out_ms = at.max(e.in_ms + MIN_TRIM_MS).min(duration);
+                    }
+                }
+                let ms = if start { e.in_ms } else { e.out_ms };
+                let r = Rect::from_center_size(egui::pos2(x_of(ms), track.center().y), Vec2::new(6.0, 24.0));
+                painter.rect_filled(r, CornerRadius::same(2), if h.hovered() || h.dragged() { Color32::WHITE } else { crate::style::ACCENT_LIGHT });
+                if h.hovered() || h.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                out.hovered |= h.hovered() || h.dragged();
+                self.edit = Some(e);
+                if h.drag_stopped() {
+                    self.seek(ms);
                 }
             }
-            let frac = self.scrub.unwrap_or((self.position_ms as f64 / duration as f64).clamp(0.0, 1.0) as f32);
-            let line = Rect::from_min_max(egui::pos2(track.left(), track.center().y - 2.0), egui::pos2(track.right(), track.center().y + 2.0));
-            painter.rect_filled(line, CornerRadius::same(2), Color32::from_white_alpha(60));
-            painter.rect_filled(Rect::from_min_max(line.min, egui::pos2(line.left() + line.width() * frac, line.bottom())), CornerRadius::same(2), crate::style::ACCENT_LIGHT);
-            painter.circle_filled(egui::pos2(track.left() + track.width() * frac, track.center().y), if resp.hovered() || self.scrub.is_some() { 7.0 } else { 5.0 }, Color32::WHITE);
-            hovered |= resp.hovered();
+            out.save = self.trim_row(ui, area, bar, &mut out.hovered);
         }
-        hovered
+        out
+    }
+
+    /// Trim mode's buttons, in a strip above the bar. Returns the trim to save on Save.
+    fn trim_row(&mut self, ui: &mut egui::Ui, area: Rect, bar: Rect, hovered: &mut bool) -> Option<Option<(i64, i64)>> {
+        let e = self.edit?;
+        let row = Rect::from_min_max(egui::pos2(bar.left(), bar.top() - 46.0), egui::pos2(bar.right(), bar.top() - 8.0));
+        ui.painter_at(area).rect_filled(row, CornerRadius::same(8), Color32::from_rgba_unmultiplied(30, 30, 30, 210));
+        *hovered |= ui.rect_contains_pointer(row);
+        let mut save = None;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(Vec2::new(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        child.spacing_mut().item_spacing.x = 8.0;
+        if child.button("Start here").on_hover_text("Start the clip at this frame (I)").clicked() {
+            self.trim_here(true);
+        }
+        if child.button("End here").on_hover_text("End the clip at this frame (O)").clicked() {
+            self.trim_here(false);
+        }
+        if child.button("Whole clip").on_hover_text("Keep the whole clip").clicked() {
+            if let Some(d) = self.duration_ms() {
+                self.edit = Some(TrimEdit { in_ms: 0, out_ms: d });
+            }
+        }
+        child.label(egui::RichText::new(format!("Keeps {} to {} ({})", precise(e.in_ms), precise(e.out_ms), precise(e.out_ms - e.in_ms))).size(12.0).color(Color32::WHITE));
+        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Save").on_hover_text("Save the trim (Enter)").clicked() {
+                save = self.trim_to_save();
+            }
+            if ui.button("Cancel").on_hover_text("Leave the trim as it was (Esc)").clicked() {
+                self.cancel_trim();
+            }
+        });
+        save
     }
 
     /// The message and the dim frame shown while the video opens or when it cannot play.
@@ -574,6 +746,12 @@ fn restart(p: &mut Playing, at_ms: i64) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `ms` as `m:ss.s`, the precision a trim point is set to.
+fn precise(ms: i64) -> String {
+    let tenths = (ms.max(0) + 50) / 100;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
 /// A speaker, with a slash when muted.

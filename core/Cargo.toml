@@ -3,6 +3,7 @@ name = "qicasa-core"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "UI-agnostic backend for qicasa: library DB, scanner, thumbnails, edits, faces, places"

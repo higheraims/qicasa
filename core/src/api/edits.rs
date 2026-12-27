@@ -648,6 +648,34 @@ pub fn set_edits<E: ScanEmitter>(
     write_edit_and_rerender(state, emitter, file_id, SidecarField::ReplaceEdits(ops))
 }
 
+/// Set a video's trim to play from `in_ms` to `out_ms`, or remove it with
+/// `None`. The trim is stored in the sidecar's edit log like an image edit;
+/// nothing is re-encoded. The grid thumbnail becomes a frame at the in-point.
+pub fn trim_file<E: ScanEmitter>(
+    state: &AppState,
+    emitter: &E,
+    file_id: i64,
+    trim: Option<(i64, i64)>,
+) -> Result<FileRow, String> {
+    if let Some((in_ms, out_ms)) = trim {
+        if in_ms < 0 || out_ms - in_ms < MIN_TRIM_MS {
+            return Err(format!("a trim must keep at least {MIN_TRIM_MS} ms"));
+        }
+    }
+    let meta = state
+        .db
+        .get_file_meta_for_write(file_id)
+        .map_err(|e| format!("DB error: {e}"))?
+        .ok_or_else(|| format!("file {file_id} not found"))?;
+    if !crate::video::is_video_name(&meta.name) {
+        return Err(format!("{} is not a video", meta.name));
+    }
+    write_edit_and_rerender(state, emitter, file_id, SidecarField::Trim(trim))
+}
+
+/// The shortest trim `trim_file` accepts.
+pub const MIN_TRIM_MS: i64 = 100;
+
 /// Shared tail of `rotate_file`/`crop_file`/`tilt_file`: write the edit
 /// through the sidecar (ordered path, via `write_sidecar_field`), then, if
 /// the file still has edits after normalisation, re-render and cache the
@@ -665,13 +693,26 @@ fn write_edit_and_rerender<E: ScanEmitter>(
     file_id: i64,
     field: SidecarField,
 ) -> Result<FileRow, String> {
-    // Every edit here is an image edit; a video has no render to apply it to.
-    if let Ok(Some(meta)) = state.db.get_file_meta_for_write(file_id) {
-        if crate::video::is_video_name(&meta.name) {
-            return Err(format!("{} is a video: image edits do not apply", meta.name));
-        }
+    // A video takes only its trim, and undoing or clearing edits (which can
+    // only remove a trim); every other edit is an image edit with no render to
+    // apply it to.
+    let is_video = matches!(state.db.get_file_meta_for_write(file_id), Ok(Some(meta)) if crate::video::is_video_name(&meta.name));
+    if is_video && !matches!(field, SidecarField::Trim(_) | SidecarField::Undo | SidecarField::ClearEdits) {
+        return Err("image edits do not apply to a video".to_string());
     }
     let row = write_sidecar_field(state, &emitter.clone(), file_id, field)?;
+    if is_video {
+        if let (Some(digest), Some(hash)) = (&row.edit_digest, &row.hash) {
+            let meta = state.db.get_file_meta_for_write(file_id).map_err(|e| format!("DB error: {e}"))?.ok_or_else(|| format!("file {file_id} not found"))?;
+            let ops = load_current_edits(&meta.folder_path, &meta.name)?;
+            let file_path = PathBuf::from(&meta.folder_path).join(&meta.name);
+            // The trim is saved either way; a missing poster only leaves the old one showing.
+            if let Err(e) = scanner::write_trimmed_poster(&file_path, hash, digest, edits::trim_of(&ops).map_or(0, |t| t.0), &state.cache_dir) {
+                eprintln!("[video] no poster at the trim for {}: {e}", file_path.display());
+            }
+        }
+        return Ok(row);
+    }
 
     if row.edit_digest.is_some() {
         let db = state.db.clone();

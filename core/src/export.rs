@@ -63,6 +63,11 @@ pub struct ExportReport {
     pub metadata_fallbacks: usize,
     pub failed: usize,
     pub skipped_missing: usize,
+    /// Trimmed videos exported as just the part kept (counted in `copied`).
+    pub trimmed: usize,
+    /// Trimmed videos that could not be cut and were exported whole instead
+    /// (also counted in `copied`).
+    pub untrimmed: usize,
 }
 
 /// Export every source into `dest_dir`, calling `on_progress(done, total)`
@@ -104,10 +109,24 @@ fn export_one(source: &ExportSource, dest_dir: &Path, report: &mut ExportReport)
     // bytes under a .jpg name. So does a Seattle FilmWorks SFW, found by
     // content since it is often named .jpg.
     let ext = crate::thumbnails::ext_of(&name).to_owned();
-    // A video is copied as it is: there is no render for it, and the GPS
-    // path below would read the whole file into memory.
+    // A video is copied as it is, or just the part its trim keeps: there is
+    // no render for it, and the GPS path below would read the whole file into
+    // memory.
     if crate::video::is_video_ext(&ext) {
         let dest = unique_dest_path(dest_dir, &name);
+        if let Some((in_ms, out_ms)) = crate::edits::trim_of(&source.edits) {
+            match crate::video::trim_copy(&source.path, &dest, in_ms, out_ms) {
+                Ok(()) => {
+                    report.copied += 1;
+                    report.trimmed += 1;
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("[export] cannot trim {}, exporting it whole: {e}", source.path.display());
+                    report.untrimmed += 1;
+                }
+            }
+        }
         match std::fs::copy(&source.path, &dest) {
             Ok(_) => report.copied += 1,
             Err(e) => {
@@ -726,5 +745,49 @@ mod tests {
         std::fs::write(dest_dir.path().join("a (2).jpg"), b"x").unwrap();
         let path = unique_dest_path(dest_dir.path(), "a.jpg");
         assert_eq!(path, dest_dir.path().join("a (3).jpg"));
+    }
+
+    #[test]
+    fn a_trimmed_video_exports_as_the_part_kept() {
+        if crate::video::tools().ffmpeg.is_none() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let make = |gop: &str, name: &str| {
+            let path = dir.path().join(name);
+            let made = crate::video::tool("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=4", "-c:v", "ffv1", "-g", gop])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            path
+        };
+        let out = dir.path().join("out");
+        let trim = vec![EditOp::Trim { in_ms: 1000, out_ms: 2500 }];
+        let length = |name: &str| crate::video::probe(&out.join(name)).unwrap().duration_ms.unwrap();
+
+        // Every frame a keyframe: the cut lands where it was asked.
+        let source = ExportSource { path: make("1", "every.mkv"), edits: trim.clone(), caption: None, gps: None };
+        let report = export_files(&[source], &out, |_, _| {});
+        assert_eq!((report.copied, report.trimmed, report.untrimmed, report.failed), (1, 1, 0, 0));
+        assert!((1300..=1700).contains(&length("every.mkv")), "{} ms", length("every.mkv"));
+
+        // One keyframe every 2 s: the copy starts at the keyframe at 0, 1 s early.
+        let source = ExportSource { path: make("20", "sparse.mkv"), edits: trim, caption: None, gps: None };
+        export_files(&[source], &out, |_, _| {});
+        assert!((2300..=2700).contains(&length("sparse.mkv")), "{} ms", length("sparse.mkv"));
+    }
+
+    #[test]
+    fn a_video_that_cannot_be_cut_exports_whole() {
+        let dir = TempDir::new().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        std::fs::write(&clip, b"not really a video").unwrap();
+        let source = ExportSource { path: clip, edits: vec![EditOp::Trim { in_ms: 0, out_ms: 1000 }], caption: None, gps: None };
+        let out = dir.path().join("out");
+        let report = export_files(&[source], &out, |_, _| {});
+        assert_eq!((report.copied, report.trimmed, report.untrimmed, report.failed), (1, 0, 1, 0));
+        assert_eq!(std::fs::read(out.join("clip.mp4")).unwrap(), b"not really a video");
     }
 }

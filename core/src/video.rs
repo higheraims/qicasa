@@ -346,6 +346,37 @@ fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
     Some((lat, lon))
 }
 
+/// Write the part of `src` from `in_ms` to `out_ms` to `dest`, copying the
+/// video and audio streams without re-encoding. The cut can only start on a
+/// keyframe, so the copy begins at the keyframe at or before `in_ms`: usually
+/// a second or two early on phone video, more on a file with few keyframes. The container and its metadata
+/// (recording date, location, rotation) carry over. There is no timeout:
+/// copying a long clip is bounded by disk speed, not by decoding. A failed
+/// copy leaves no file at `dest`.
+pub fn trim_copy(src: &Path, dest: &Path, in_ms: i64, out_ms: i64) -> Result<(), ToolError> {
+    let secs = |ms: i64| format!("{:.3}", ms.max(0) as f64 / 1000.0);
+    let mut cmd = tool("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin", "-n"]);
+    cmd.args(["-ss", &secs(in_ms)]).arg("-i").arg(src);
+    cmd.args(["-t", &secs(out_ms - in_ms)]);
+    // Video and audio only: the data streams phones add (timecode, live photo
+    // metadata) often cannot be written to the same container again.
+    cmd.args(["-map", "0:v", "-map", "0:a?", "-c", "copy", "-map_metadata", "0", "-avoid_negative_ts", "make_zero"]);
+    cmd.arg(dest);
+    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ToolError::Missing("ffmpeg")),
+        Err(e) => return Err(ToolError::Failed(format!("starting ffmpeg: {e}"))),
+    };
+    if out.status.success() && dest.is_file() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(dest);
+    let msg = String::from_utf8_lossy(&out.stderr);
+    Err(ToolError::Failed(msg.lines().last().unwrap_or("ffmpeg failed").trim().to_owned()))
+}
+
 /// Where in a video its poster frame is taken: a second in, or a tenth of the
 /// way through a clip shorter than ten seconds. The very first frame of a
 /// phone clip is often black or blurred by the camera settling.

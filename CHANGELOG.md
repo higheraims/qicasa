@@ -6,6 +6,36 @@ next version's entry, and the release workflow copies it to the GitHub release.
 
 ## Unreleased
 
+## 0.3.1 - 2026-12-27
+
+### Added
+- Help > Check for Updates asks GitHub for the latest qicasa release and says
+  whether it is newer than the one running. If it is, a button opens its
+  download page. qicasa only checks when you pick the menu item.
+- Help > About now shows the project's GitHub address.
+- Trim a video in the viewer: Trim shows the whole clip with a handle at each
+  end, Start here and End here (or I and O) set them to the frame on screen,
+  and Save stores the trim beside the file the way photo edits are stored. The
+  video file is not changed. A trimmed video plays only the part kept, in the
+  viewer and in slideshows, its grid frame comes from the new start, and the
+  info panel shows the trimmed length. Undo trim, or Undo All Edits, gives the
+  whole clip back. Copy All Effects is greyed out for videos.
+- Export writes a trimmed video as just the part kept, copied without
+  re-encoding, so it is quick and loses no quality. A cut can only start on a
+  keyframe, so the copy may start a little before the trim, usually by less
+  than 2 seconds; the export summary says so. A video ffmpeg cannot cut is
+  exported whole, and the summary says that too.
+
+### Changed
+- The search filters (Starred, Has location, dates and search text) now work
+  the way Picasa's do: the folder view stays, each folder shows only the
+  photos that match, and folders with no matches are left out of the grid and
+  the folder list. Before, a search showed every match in one flat list with
+  no folders.
+- An older qicasa no longer wipes a library database written by a newer one.
+  It stops with a message saying which file it is and what to do. Before,
+  running an old and a new copy in turn rebuilt the library on every switch.
+
 ## 0.3.0 - 2026-12-27
 
 ### Added

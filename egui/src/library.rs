@@ -8,6 +8,7 @@
 
 use qicasa_core::pathkey::trim_key;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -21,12 +22,14 @@ use qicasa_core::AppState;
 
 use crate::dates::{self, DateGroup, DateOrder, Day, GroupKey};
 use crate::order::{self, FlatSort, FolderView};
+use crate::search::Spec;
 
 /// How long a `folder_changed` waits for more before its folder is re-listed.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub enum Msg {
-    Sections { epoch: u64, sections: Vec<SectionRow>, folders: Vec<FolderRow>, roots: Vec<RootRow>, took: Duration },
+    /// `ids`: the photos the search filter matched, when one is on.
+    Sections { epoch: u64, sections: Vec<SectionRow>, folders: Vec<FolderRow>, roots: Vec<RootRow>, ids: Option<Arc<HashSet<i64>>>, took: Duration },
     Files(i64, Vec<FileRow>),
     /// A star write finished: the rows core returned, and the ratings the targets had before.
     Rated { before: Vec<(i64, i64)>, result: Result<Vec<FileRow>, String> },
@@ -226,6 +229,13 @@ pub struct Library {
     /// Request counters, so an answer that arrives after a newer one is dropped.
     seq: (u64, u64, u64),
     applied: (u64, u64, u64),
+    /// The header search's filter. While one is on the folder views show only the photos it
+    /// matches, and only the folders holding any of them.
+    filter: Option<Spec>,
+    /// The photos `filter` matched at the last listing.
+    filter_ids: Option<Arc<HashSet<i64>>>,
+    /// `epoch`, readable by the loader thread so a listing that has been replaced stops sending.
+    live_epoch: Arc<AtomicU64>,
 }
 
 impl Library {
@@ -285,6 +295,9 @@ impl Library {
             immich_progress: None,
             seq: (0, 0, 0),
             applied: (0, 0, 0),
+            filter: None,
+            filter_ids: None,
+            live_epoch: Arc::new(AtomicU64::new(0)),
         };
         lib.start_listing(false);
         lib.refresh_people();
@@ -621,6 +634,19 @@ impl Library {
         }
     }
 
+    /// The header search changed: list everything again through the new filter (or none).
+    pub fn set_filter(&mut self, filter: Option<Spec>) {
+        if filter == self.filter {
+            return;
+        }
+        self.filter = filter;
+        self.start_listing(true);
+    }
+
+    pub fn filtered(&self) -> bool {
+        self.filter.is_some()
+    }
+
     /// View > Hidden Pictures: flip core's switch, then read everything again, since
     /// every listing differs. Old lists stay on screen until the new ones arrive.
     pub fn set_show_hidden(&mut self, show: bool) {
@@ -641,6 +667,9 @@ impl Library {
         self.epoch += 1;
         self.listing = true;
         let epoch = self.epoch;
+        self.live_epoch.store(epoch, Ordering::Relaxed);
+        let live = Arc::clone(&self.live_epoch);
+        let filter = self.filter.clone();
         let show_hidden = self.show_hidden;
         let have: HashSet<i64> = if all { HashSet::new() } else { self.sections.iter().filter(|s| s.files.is_some()).map(|s| s.row.folder_id).collect() };
         let state = Arc::clone(&self.state);
@@ -652,12 +681,54 @@ impl Library {
             let sections: Vec<SectionRow> = api::library::list_library_sections(&state).unwrap_or_default().into_iter().filter(|s| show_hidden || !s.hidden).collect();
             let folders = api::library::list_folders(&state).unwrap_or_default();
             let roots = api::library::list_roots(&state).unwrap_or_default();
+            if let Some(filter) = filter {
+                // Filtered: read every folder first, then send only the folders with a match,
+                // so a folder with none never appears.
+                let mut search = filter.filter();
+                search.limit = Some(i64::MAX);
+                let matched: HashSet<i64> = api::library::search_files(&state, search)
+                    .unwrap_or_else(|e| {
+                        eprintln!("[egui] search_files failed: {e}");
+                        Vec::new()
+                    })
+                    .into_iter()
+                    .map(|f| f.id)
+                    .collect();
+                let mut kept = Vec::new();
+                let mut lists = Vec::new();
+                for row in sections {
+                    if live.load(Ordering::Relaxed) != epoch {
+                        return;
+                    }
+                    let files: Vec<FileRow> = if matched.is_empty() { Vec::new() } else { api::library::list_files_ordered(&state, row.folder_id).unwrap_or_default().into_iter().filter(|f| matched.contains(&f.id)).collect() };
+                    if !files.is_empty() {
+                        lists.push((row.folder_id, files));
+                        kept.push(row);
+                    }
+                }
+                // The folder tree keeps the folders with a match and the folders above them.
+                let folders: Vec<FolderRow> = folders.into_iter().filter(|f| kept.iter().any(|k| qicasa_core::pathkey::strip_root(&k.path, &f.path).is_some())).collect();
+                if tx.send(Msg::Sections { epoch, sections: kept, folders, roots, ids: Some(Arc::new(matched)), took: started.elapsed() }).is_err() {
+                    return;
+                }
+                for (folder_id, files) in lists {
+                    if tx.send(Msg::Files(folder_id, files)).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send(Msg::Done { epoch, took: started.elapsed() });
+                ctx.request_repaint();
+                return;
+            }
             let ids: Vec<i64> = sections.iter().map(|s| s.folder_id).filter(|id| !have.contains(id)).collect();
-            if tx.send(Msg::Sections { epoch, sections, folders, roots, took: started.elapsed() }).is_err() {
+            if tx.send(Msg::Sections { epoch, sections, folders, roots, ids: None, took: started.elapsed() }).is_err() {
                 return;
             }
             ctx.request_repaint();
             for (n, folder_id) in ids.into_iter().enumerate() {
+                if live.load(Ordering::Relaxed) != epoch {
+                    return;
+                }
                 let files = api::library::list_files_ordered(&state, folder_id).unwrap_or_default();
                 if tx.send(Msg::Files(folder_id, files)).is_err() {
                     return;
@@ -750,11 +821,15 @@ impl Library {
     }
 
     fn refresh_folder(&self, folder_id: i64) {
+        let ids = self.filter_ids.clone();
         let state = Arc::clone(&self.state);
         let tx = self.emitter.tx.clone();
         let ctx = self.emitter.ctx.clone();
         std::thread::spawn(move || {
-            if let Ok(files) = api::library::list_files_ordered(&state, folder_id) {
+            if let Ok(mut files) = api::library::list_files_ordered(&state, folder_id) {
+                if let Some(ids) = &ids {
+                    files.retain(|f| ids.contains(&f.id));
+                }
                 if tx.send(Msg::Files(folder_id, files)).is_ok() {
                     ctx.request_repaint();
                 }
@@ -796,14 +871,17 @@ impl Library {
         let mut stale = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Sections { epoch, sections, folders, roots, took } => {
+                Msg::Sections { epoch, sections, folders, roots, ids, took } => {
                     if epoch != self.epoch {
                         continue;
                     }
+                    // Lists read through a different filter (or none) are not this listing's.
+                    let reuse = ids.is_none() && self.filter_ids.is_none();
+                    self.filter_ids = ids;
                     let mut known: HashSet<i64> = folders.iter().map(|f| f.id).collect();
                     known.extend(sections.iter().map(|s| s.folder_id));
                     let root_paths: Vec<String> = roots.iter().map(|r| r.path.clone()).collect();
-                    let mut old: HashMap<i64, Vec<FileRow>> = self.sections.drain(..).filter_map(|s| s.files.map(|f| (s.row.folder_id, f))).collect();
+                    let mut old: HashMap<i64, Vec<FileRow>> = self.sections.drain(..).filter(|_| reuse).filter_map(|s| s.files.map(|f| (s.row.folder_id, f))).collect();
                     self.sections = sections
                         .into_iter()
                         .map(|row| {

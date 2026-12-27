@@ -4,11 +4,14 @@ default-members = ["core", "egui"]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 # The tile User-Agent (places.rs) is built from this at compile time:
 # qicasa/<version> (<authors>). Keep a reachable contact here.
 authors = ["qicasa <qicasa@higheraims.net>"]
 license = "GPL-3.0-or-later"
+# Help > About shows it, and Help > Check for Updates asks this repository's
+# GitHub releases (core/src/updates.rs).
+repository = "https://github.com/higheraims/qicasa"
 edition = "2021"
 rust-version = "1.89"
 

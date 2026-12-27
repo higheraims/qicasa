@@ -1,7 +1,7 @@
 //! The header search box and its filters: text over names, folders and captions,
 //! Starred only, Has location, a From/To date range behind a "Dates" toggle, and a
 //! clear button. What the controls hold turns into a `Spec`, the
-//! filter `search_files` runs; the app shows the matches on a flat page and returns to the
+//! filter `search_files` runs; the folder views show only the matches, and the app returns to the
 //! page the user was on when the box is cleared.
 //!
 //! Typing waits out `TEXT_DEBOUNCE` before a query is sent; the toggles and dates send at

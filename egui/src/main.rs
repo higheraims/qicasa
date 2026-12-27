@@ -57,6 +57,7 @@ mod thumbs;
 mod tray;
 mod tree;
 mod uistate;
+mod update_check;
 mod viewer;
 
 use std::path::PathBuf;

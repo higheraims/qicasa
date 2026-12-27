@@ -1140,7 +1140,7 @@ impl Db {
 // ── Schema bootstrap ──────────────────────────────────────────────────────────
 
 /// True if opening `db_path` would rebuild the cache from scratch — the DB is
-/// missing, unreadable, or a schema-version mismatch. Callers use this to
+/// missing, unreadable, or an older schema version. Callers use this to
 /// invalidate caches keyed by ephemeral row ids (the quick-thumb cache), since
 /// a rebuild reassigns file ids and those files would otherwise serve the wrong
 /// photo's thumbnail.
@@ -1149,9 +1149,10 @@ pub fn will_recreate(db_path: &Path) -> bool {
         return true;
     }
     match try_open(db_path) {
+        // A newer schema is refused, not rebuilt (see `open_or_recreate`).
         Ok(conn) => conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .map(|v| v != CURRENT_VERSION)
+            .map(|v| v < CURRENT_VERSION)
             .unwrap_or(true),
         Err(_) => true,
     }
@@ -1168,7 +1169,19 @@ fn open_or_recreate(db_path: &Path) -> rusqlite::Result<Connection> {
         if version == CURRENT_VERSION {
             return Ok(conn);
         }
-        // Mismatch. Roots are user configuration (the folders the user added to
+        // A newer qicasa wrote this. Rebuilding it here would cost that build a full
+        // re-index the next time it runs, and running both builds in turn would rebuild
+        // on every switch, so refuse and leave the file alone.
+        if version > CURRENT_VERSION {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+                Some(format!(
+                    "{} was written by a newer version of qicasa (database version {version}; this one reads version {CURRENT_VERSION}). Run the newer qicasa, or delete the file to rebuild it from your folders.",
+                    db_path.display()
+                )),
+            ));
+        }
+        // An older schema. Roots are user configuration (the folders the user added to
         // their library), not rebuildable cache, so salvage them before the
         // wipe. Files, folders, and thumbnails all rebuild from a rescan once
         // the roots are back. Content hashes rebuild too, but only by reading
@@ -2570,7 +2583,7 @@ mod tests {
         // user_version_mismatch_with_unreadable_roots_recreates_cleanly below.
         {
             let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 99").unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
         }
 
         // open_or_recreate should delete it and create fresh.
@@ -2609,7 +2622,7 @@ mod tests {
                 "INSERT INTO files (folder_id, name, size, mtime) VALUES (1, 'x.jpg', 1, 1)",
                 [],
             ).unwrap();
-            conn.execute_batch("PRAGMA user_version = 99").unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
         }
 
         let conn = open_or_recreate(&db_path).unwrap();
@@ -2662,7 +2675,7 @@ mod tests {
                 "INSERT INTO files (folder_id, name, size, mtime, hash) VALUES (1, 'a.jpg', 10, 100, 'aaaa');
                  INSERT INTO files (folder_id, name, size, mtime, hash) VALUES (1, 'b.jpg', 20, 200, 'bbbb');
                  INSERT INTO files (folder_id, name, size, mtime, hash) VALUES (1, 'c.jpg', 30, 300, NULL);
-                 PRAGMA user_version = 99",
+                 PRAGMA user_version = 1",
             ).unwrap();
         }
 
@@ -2719,7 +2732,7 @@ mod tests {
         {
             let conn = create_fresh(&db_path).unwrap();
             conn.execute_batch("DROP TABLE roots").unwrap();
-            conn.execute_batch("PRAGMA user_version = 99").unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
         }
 
         // Salvage must fail closed: open_or_recreate still succeeds and
@@ -2744,12 +2757,40 @@ mod tests {
         { let _db = Db::open(&db_path).unwrap(); }
         assert!(!will_recreate(&db_path), "valid current-version DB should not recreate");
 
-        // Version mismatch → would recreate.
+        // Older version → would recreate.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
+        }
+        assert!(will_recreate(&db_path), "an older DB should report recreate");
+
+        // Newer version → refused, not recreated, so the quick cache must stay.
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA user_version = 999").unwrap();
         }
-        assert!(will_recreate(&db_path), "version-mismatched DB should report recreate");
+        assert!(!will_recreate(&db_path), "a newer DB is refused, not recreated");
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_and_left_alone() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("lib.db");
+        {
+            let db = Db::open(&db_path).unwrap();
+            db.add_root(Path::new("/path/to/data"), None).unwrap();
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", CURRENT_VERSION + 1)).unwrap();
+        }
+        let err = Db::open(&db_path).err().expect("a newer schema must not open");
+        assert!(err.to_string().contains("newer version of qicasa"), "{err}");
+        let conn = Connection::open(&db_path).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, CURRENT_VERSION + 1, "the version is left as it was");
+        let roots: i64 = conn.query_row("SELECT COUNT(*) FROM roots", [], |r| r.get(0)).unwrap();
+        assert_eq!(roots, 1, "the newer DB is left as it was");
     }
 
     #[test]

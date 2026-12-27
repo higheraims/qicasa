@@ -787,3 +787,51 @@ fn run_scan_includes_videos_only_when_turned_on() {
     scan();
     assert_eq!(names().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a.jpg"]);
 }
+
+#[test]
+fn a_video_trim_goes_in_the_sidecar_and_moves_the_poster() {
+    use qicasa_core::api::edits;
+    use qicasa_core::edits::EditOp;
+    use qicasa_core::scanner::{NoopEmitter, THUMB_SIZE};
+    use qicasa_core::video;
+
+    if video::tools().ffmpeg.is_none() {
+        eprintln!("ffmpeg not installed: skipped");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let (data, cache, root) = (dir.path().join("data"), dir.path().join("cache"), dir.path().join("root"));
+    for d in [&data, &cache, &root] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let clip = root.join("clip.mkv");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=2", "-c:v", "ffv1"])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::write(root.join("a.jpg"), make_tiny_jpeg(1, 2, 3)).unwrap();
+
+    let state = qicasa_core::AppState::open(&data, &cache).unwrap();
+    let root_id = state.db.add_root(&root, None).unwrap();
+    let folder_id = state.db.upsert_folder(root_id, &root).unwrap();
+    let stat = |name: &str, kind| FileStat { folder_id, name: name.into(), size: std::fs::metadata(root.join(name)).unwrap().len() as i64, mtime: 0, kind };
+    let ids = state.db.upsert_files_stat(vec![stat("clip.mkv", FileKind::Video), stat("a.jpg", FileKind::SupportedImage)]).unwrap();
+    let (video_id, photo_id) = (ids[0], ids[1]);
+
+    let row = edits::trim_file(&state, &NoopEmitter, video_id, Some((500, 1500))).unwrap();
+    assert_eq!(edits::get_edits(&state, video_id).unwrap(), vec![EditOp::Trim { in_ms: 500, out_ms: 1500 }]);
+    let (hash, digest) = (row.hash.clone().unwrap(), row.edit_digest.clone().unwrap());
+    assert!(thumbnails::edited_cache_path(&state.cache_dir, &hash, THUMB_SIZE, &digest).exists(), "a poster at the in-point");
+
+    // Too short, a photo, and image edits on a video are all refused.
+    assert!(edits::trim_file(&state, &NoopEmitter, video_id, Some((500, 550))).is_err());
+    assert!(edits::trim_file(&state, &NoopEmitter, photo_id, Some((0, 1000))).is_err());
+    assert!(edits::set_edits(&state, &NoopEmitter, video_id, vec![EditOp::Rotate { turns: 1 }]).is_err());
+
+    // Undo All Edits takes the trim off.
+    let row = edits::clear_edits(&state, &NoopEmitter, video_id).unwrap();
+    assert_eq!(row.edit_digest, None);
+    assert!(edits::get_edits(&state, video_id).unwrap().is_empty());
+}

@@ -51,6 +51,7 @@ use crate::thumbs::{Requests, Textures};
 use crate::tray;
 use crate::dates::{month_title, DateOrder, GroupKey};
 use crate::uistate::{LastSelection, Store, ThumbSize};
+use crate::update_check::UpdateCheck;
 use crate::viewer::Viewer;
 
 const FRAME_WINDOW: usize = 60;
@@ -74,6 +75,8 @@ enum Page {
 /// actions ask before they run (the viewer asks its own).
 enum Dialog {
     About,
+    /// Help > Check for Updates: waiting on response from GitHub.
+    UpdateCheck(UpdateCheck),
     Shortcuts,
     Trash { ids: Vec<i64>, name: Option<String> },
     ClearEdits { ids: Vec<i64>, name: Option<String> },
@@ -562,11 +565,8 @@ impl App {
     /// Show an album, auto album or tag on the surface page.
     fn open_surface(&mut self, ctx: &egui::Context, source: Source) {
         self.page = Page::Surface;
-        // Another album, tag or place of photos starts with only what is held (a search keeps the
-        // folder's selection, which the grid still holds).
-        if !matches!(source, Source::Search(_)) {
-            self.grid.selection.clear();
-        }
+        // Another album, tag or place of photos starts with only what is held.
+        self.grid.selection.clear();
         self.flat.open(source, &self.lib, ctx);
     }
 
@@ -574,10 +574,6 @@ impl App {
     fn open_immich(&mut self, id: String, name: String) {
         self.page = Page::Immich;
         self.immich.open(id, name, &mut self.tex);
-    }
-
-    fn on_search(&self) -> bool {
-        self.page == Page::Surface && matches!(self.flat.source, Some(Source::Search(_)))
     }
 
     /// Where the user is now, for a search to return to.
@@ -592,14 +588,18 @@ impl App {
     /// The search box asked for something: show the matches, or go back.
     fn apply_search(&mut self, ctx: &egui::Context, change: search::Change) {
         match change {
+            // As in Picasa, a search filters the folder views: each folder shows only its
+            // matches, and a folder without any is left out.
             search::Change::Run(spec) => {
-                if !self.on_search() {
+                if !self.lib.filtered() {
                     self.search_from = Some(self.here());
                 }
-                self.open_surface(ctx, Source::Search(spec));
+                self.page = Page::Library;
+                self.lib.set_filter(Some(spec));
             }
             search::Change::Clear => {
-                if self.on_search() {
+                if self.lib.filtered() {
+                    self.lib.set_filter(None);
                     self.leave_search(ctx);
                 }
             }
@@ -613,20 +613,15 @@ impl App {
             Some(Return::People) => self.page = Page::People,
             Some(Return::Library) | None => self.page = Page::Library,
         }
-        if matches!(self.flat.source, Some(Source::Search(_))) {
-            self.flat.source = None;
-        }
     }
 
     /// The user went to another page by itself: the search ends there, and its box empties.
     fn end_search(&mut self) {
-        if self.search.is_active() || self.on_search() {
+        if self.search.is_active() || self.lib.filtered() {
             self.search.clear();
         }
         self.search_from = None;
-        if matches!(self.flat.source, Some(Source::Search(_))) {
-            self.flat.source = None;
-        }
+        self.lib.set_filter(None);
     }
 
     /// Reopen the page the last session ended on, once the lists it depends on have loaded.
@@ -1005,6 +1000,7 @@ impl App {
             Command::ToggleTags => self.tags_open = !self.tags_open,
             Command::Shortcuts => self.dialog = if matches!(self.dialog, Some(Dialog::Shortcuts)) { None } else { Some(Dialog::Shortcuts) },
             Command::About => self.dialog = Some(Dialog::About),
+            Command::CheckForUpdates => self.dialog = Some(Dialog::UpdateCheck(UpdateCheck::start(ctx))),
         }
         ctx.request_repaint();
     }
@@ -1050,6 +1046,7 @@ impl App {
         let Some(mut dialog) = self.dialog.take() else { return };
         let (keep, run) = match &mut dialog {
             Dialog::About => (dialogs::about(ctx) == Outcome::Open, None),
+            Dialog::UpdateCheck(d) => (d.show(ctx), None),
             Dialog::Shortcuts => (dialogs::shortcuts(ctx) == Outcome::Open, None),
             Dialog::Trash { ids, name } => {
                 let (title, text) = match name {
@@ -1433,7 +1430,8 @@ fn with_rows(base: &MenuCtx, rows: &[&FileRow], anchor: Option<&FileRow>) -> Men
     MenuCtx {
         anchor_hidden: anchor.is_some_and(|r| r.hidden),
         videos: rows.iter().filter(|r| r.kind == qicasa_core::types::FileKind::Video).count(),
-        copy_source: rows.len() == 1 && rows[0].edit_digest.is_some(),
+        // A video's only edit is its trim, which has nowhere to go on a photo.
+        copy_source: rows.len() == 1 && rows[0].edit_digest.is_some() && rows[0].kind != qicasa_core::types::FileKind::Video,
         targets: rows.len(),
         all_starred: !rows.is_empty() && rows.iter().all(|r| r.rating > 0),
         located: rows.first().is_some_and(|r| r.lat.is_some() && r.lon.is_some()),
@@ -1670,6 +1668,7 @@ impl eframe::App for App {
         }
         // The search box: a change in its controls becomes a query once typing has paused.
         // A search covers the whole library, as Picasa's does, whatever folder is highlighted.
+        // While one is on, the folder views show only its matches.
         let (change, wait) = self.search.poll(Instant::now(), shown.text_edited, None);
         if let Some(wait) = wait {
             ctx.request_repaint_after(wait);
@@ -1691,13 +1690,7 @@ impl eframe::App for App {
                 // page just returns.
                 match self.viewer_origin {
                     Origin::Grid => self.grid.reveal(&self.lib, id),
-                    Origin::Surface => {
-                        self.flat.reveal(id);
-                        // A caption or star changed in the viewer can move a photo in or out of the matches.
-                        if self.on_search() {
-                            self.flat.refresh(&self.lib, &ctx);
-                        }
-                    }
+                    Origin::Surface => self.flat.reveal(id),
                     _ => {}
                 }
                 ctx.request_repaint();
@@ -1796,26 +1789,14 @@ impl eframe::App for App {
                     let immich_active = self.immich.page.as_ref().filter(|_| self.page == Page::Immich).map(|p| p.id.clone());
                     let active = Active {
                         people: (self.page == Page::People).then_some(self.people.sel),
-                        // A search limited to a folder leaves that folder highlighted; an unlimited one highlights nothing.
                         immich: immich_active.as_deref(),
-                        surface: match &self.flat.source {
-                            Some(Source::Search(spec)) if spec.folder_prefix.is_some() => None,
-                            source if self.page == Page::Surface => source.as_ref(),
-                            _ => None,
-                        },
+                        surface: self.flat.source.as_ref().filter(|_| self.page == Page::Surface),
                     };
                     match self.sidebar.show(ui, &mut self.lib, &mut self.immich, active, self.places.list(), Menus { folder: &folder_menu, album: &album_menu }) {
                         Some(Action::Surface(source)) => {
                             self.restore = None;
                             self.end_search();
                             opened = Some(source);
-                        }
-                        Some(Action::Goto(goto)) if self.on_search() => {
-                            // A folder clicked while searching leaves the search as it is;
-                            // clearing it then lands on that folder.
-                            self.restore = None;
-                            self.search_from = Some(Return::Library);
-                            self.scroll_to(goto);
                         }
                         Some(Action::Goto(goto)) => {
                             self.restore = None;
@@ -1826,12 +1807,6 @@ impl eframe::App for App {
                             if !back {
                                 self.go_to(goto);
                             }
-                        }
-                        // As for a folder: a search stays, and the month left behind is returned to as it was.
-                        Some(Action::Date { key, .. }) if self.on_search() => {
-                            self.restore = None;
-                            self.search_from = Some(Return::Library);
-                            self.grid.scroll_to_group(key);
                         }
                         Some(Action::Date { key, same }) => {
                             self.restore = None;

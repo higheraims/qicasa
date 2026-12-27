@@ -33,6 +33,8 @@ pub enum Action {
     /// A one-click fix: each toggles its op on or off.
     Fix(Fix),
     ClearEdits,
+    /// Set a video's trim, or remove it with `None`.
+    Trim(Option<(i64, i64)>),
 }
 
 /// The parameters `effect_file` takes after the file id.
@@ -204,6 +206,7 @@ fn run(state: &AppState, em: &EguiEmitter, id: i64, action: Action) -> Vec<Event
         Action::Fix(Fix::AutoColor) => ("autocolor", api::edits::autocolor_file(state, em, id)),
         Action::Fix(Fix::Enhance) => ("enhance", api::edits::enhance_file(state, em, id)),
         Action::ClearEdits => ("clear", api::edits::clear_edits(state, em, id)),
+        Action::Trim(trim) => ("trim", api::edits::trim_file(state, em, id, trim)),
         Action::Caption(text) => ("caption", api::metadata::set_caption(state, em, id, text)),
         Action::Delete => {
             return match api::library::delete_file(state, em, id) {

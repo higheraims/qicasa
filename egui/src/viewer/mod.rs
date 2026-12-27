@@ -434,6 +434,26 @@ impl Viewer {
         if std::mem::take(&mut self.caption_focus) && pressed(Modifiers::NONE, Key::Escape) {
             return;
         }
+        // Trim mode has the keys that set and save the trim.
+        if let Some(player) = self.video.as_mut().filter(|p| p.trimming()) {
+            if pressed(Modifiers::NONE, Key::Escape) {
+                player.cancel_trim();
+                return;
+            }
+            if pressed(Modifiers::NONE, Key::Enter) {
+                let save = player.trim_to_save();
+                if let Some(trim) = save {
+                    self.save_trim(trim);
+                }
+                return;
+            }
+            if pressed(Modifiers::NONE, Key::I) {
+                player.trim_here(true);
+            }
+            if pressed(Modifiers::NONE, Key::O) {
+                player.trim_here(false);
+            }
+        }
         // The first Escape on a zoomed photo resets the zoom.
         if pressed(Modifiers::NONE, Key::Escape) {
             if self.slideshow.is_some() {
@@ -610,6 +630,13 @@ impl Viewer {
                 }
                 Event::Edits { id, ops } => {
                     if id == self.row.id {
+                        // A video's trim, as core now has it (after a save, or one that failed).
+                        if let Some(player) = self.video.as_mut().filter(|p| p.id == id && !p.trimming()) {
+                            let trim = qicasa_core::edits::trim_of(&ops);
+                            if player.trim() != trim {
+                                player.set_trim(trim);
+                            }
+                        }
                         self.edits = ops;
                     }
                 }
@@ -684,6 +711,10 @@ impl Viewer {
         if let Some(r) = self.rows.get(&id) {
             self.row = r.clone();
         }
+        // Undo All Edits from the menu removed the trim.
+        if let Some(player) = self.video.as_mut().filter(|p| p.id == id && self.row.edit_digest.is_none() && p.trim().is_some() && !p.trimming()) {
+            player.set_trim(None);
+        }
         if self.seen_id != Some(id) {
             self.end_mode_for(self.seen_id);
             self.seen_id = Some(id);
@@ -691,7 +722,7 @@ impl Viewer {
             if self.row.kind == FileKind::Video {
                 match qicasa_core::api::library::file_abs_path(&self.state, id) {
                     // A slideshow plays a video only while the show plays; the viewer plays it at once.
-                    Ok(path) => self.video = Some(video::Player::open(id, path.into(), self.slideshow.as_ref().is_none_or(|s| s.playing))),
+                    Ok(path) => self.video = Some(video::Player::open(id, path.into(), self.slideshow.as_ref().is_none_or(|s| s.playing), Arc::clone(&self.state))),
                     Err(e) => eprintln!("[egui] viewer: no path for video {id}: {e}"),
                 }
             }
@@ -978,11 +1009,18 @@ impl Viewer {
             egui::Spinner::new().size(28.0).color(TEXT_MUTED).paint_at(ui, r);
         }
         // In a slideshow the show's own bar is the control; elsewhere the video's bar shows
-        // while the pointer is over the video or it is paused.
+        // while the pointer is over the video, it is paused, or trim mode is open.
         let mut on_controls = false;
-        if !slide && (ui.rect_contains_pointer(area) || !player.is_playing()) {
-            on_controls = player.controls(ui, area);
+        let mut save = None;
+        if !slide && (ui.rect_contains_pointer(area) || !player.is_playing() || player.trimming()) {
+            let out = player.controls(ui, area);
+            on_controls = out.hovered;
+            save = out.save;
         }
+        if let Some(trim) = save {
+            self.save_trim(trim);
+        }
+        let Some(player) = self.video.as_mut() else { return };
         if resp.clicked() && !on_controls && !slide {
             player.toggle();
         }
@@ -996,6 +1034,13 @@ impl Viewer {
                 }
             });
         }
+    }
+
+    /// Store the current video's trim (`None` for the whole clip) and leave trim mode.
+    pub(super) fn save_trim(&mut self, trim: Option<(i64, i64)>) {
+        let Some(player) = self.video.as_mut() else { return };
+        player.set_trim(trim);
+        self.worker.submit(player.id, Action::Trim(trim));
     }
 
     fn delete_modal(&mut self, ctx: &egui::Context) {

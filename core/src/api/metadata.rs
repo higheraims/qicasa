@@ -379,6 +379,8 @@ pub enum SidecarField {
     ClearEdits,
     /// Replace the whole edit log (paste all effects).
     ReplaceEdits(Vec<edits::EditOp>),
+    /// Set or remove a video's trim, via `edits::push_trim`.
+    Trim(Option<(i64, i64)>),
 }
 
 /// Shared implementation for `set_rating` and `set_caption`.
@@ -504,6 +506,11 @@ pub fn write_sidecar_field<E: ScanEmitter>(
         }
         SidecarField::ReplaceEdits(ops) => {
             entry.edits = if ops.is_empty() { None } else { Some(ops.clone()) };
+        }
+        SidecarField::Trim(trim) => {
+            let mut ops = entry.edits.take().unwrap_or_default();
+            edits::push_trim(&mut ops, *trim);
+            entry.edits = if ops.is_empty() { None } else { Some(ops) };
         }
     }
 

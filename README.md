@@ -46,7 +46,8 @@ quick edits, and albums.
 - **Videos (optional).** Turn on Settings > Videos > Include videos and .mp4,
   .mov, .avi, .mkv and .m4v files show in the grid with a play symbol and
   their length, sort by the date they were recorded, and play with sound in
-  the viewer and in slideshows. Off by default; while off, qicasa does not
+  the viewer and in slideshows. Trimming keeps a start and end point beside
+  the file without changing it. Off by default; while off, qicasa does not
   read video files at all. Needs ffmpeg, see below.
 - **Picasa import.** Reads existing Picasa data, so your albums and face tags are
   not lost.
