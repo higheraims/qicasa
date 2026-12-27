@@ -6,12 +6,16 @@ use serde::{Deserialize, Serialize};
 pub enum FileKind {
     SupportedImage = 0,
     Unsupported = 1,
+    /// A video file, listed only while videos are turned on
+    /// (`video::included`). Its thumbnail is a poster frame from ffmpeg.
+    Video = 2,
 }
 
 impl FileKind {
     pub fn from_i64(v: i64) -> Self {
         match v {
             1 => Self::Unsupported,
+            2 => Self::Video,
             _ => Self::SupportedImage,
         }
     }
@@ -80,6 +84,8 @@ pub struct FileRow {
     /// "picasa" (sidecar) or "exif" (the file); `None` when there is no
     /// location.
     pub location_source: Option<String>,
+    /// A video's length; `None` for a photo, or a video not probed yet.
+    pub duration_ms: Option<i64>,
 }
 
 /// Input to `upsert_files_stat`.
@@ -106,6 +112,8 @@ pub struct FileIngest {
     /// Keywords embedded in the file (IPTC / XMP).
     pub keywords: Vec<String>,
     pub thumb_state: ThumbState,
+    /// A video's length; `None` for a photo.
+    pub duration_ms: Option<i64>,
 }
 
 /// Input to `update_file_quick` — EXIF fields from the prefix read.

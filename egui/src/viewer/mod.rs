@@ -16,6 +16,7 @@ mod slideshow;
 mod tool_bars;
 mod tools;
 mod tune;
+mod video;
 mod zoom;
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, Key, Modifiers, Pos2, Rect, Sense, Vec2};
 use qicasa_core::api::library::ExifInfo;
 use qicasa_core::edits::EditOp;
-use qicasa_core::types::FileRow;
+use qicasa_core::types::{FileKind, FileRow};
 use qicasa_core::AppState;
 
 use crate::library::{EguiEmitter, Library};
@@ -163,22 +164,24 @@ pub struct Viewer {
     menu_armed: bool,
     /// The command picked from the right-click menu, once.
     menu_pick: Option<crate::commands::Command>,
+    /// The player for the current row when it is a video.
+    video: Option<video::Player>,
     /// The slideshow chrome is up in place of the info panel.
     slideshow: Option<slideshow::Slideshow>,
 }
 
-/// The photos the viewer moves through, with the unsupported files left out (they cannot be
-/// opened, so Left and Right never stop on one), and the index `index` becomes. When the photo
-/// asked for is itself unsupported the viewer opens on the next one that is not, else the
-/// previous. `None` when `index` is out of range or nothing in the list can be shown.
+/// The photos and videos the viewer moves through, with the unsupported files left out (they
+/// cannot be opened, so Left and Right never stop on one), and the index `index` becomes. When
+/// the row asked for is itself unsupported the viewer opens on the next one that is not, else
+/// the previous. `None` when `index` is out of range or nothing in the list can be shown.
 fn viewable(rows: Vec<FileRow>, index: usize) -> Option<(Vec<FileRow>, usize)> {
     if index >= rows.len() {
         return None;
     }
-    let ok = |r: &FileRow| r.kind != qicasa_core::types::FileKind::Unsupported;
+    let ok = crate::grid::selectable;
     let at = (index..rows.len()).find(|&i| ok(&rows[i])).or_else(|| (0..index).rev().find(|&i| ok(&rows[i])))?;
     let before = rows[..at].iter().filter(|r| ok(r)).count();
-    Some((rows.into_iter().filter(|r| ok(r)).collect(), before))
+    Some((rows.into_iter().filter(ok).collect(), before))
 }
 
 impl Viewer {
@@ -277,6 +280,7 @@ impl Viewer {
             adjust_request: false,
             menu_armed: false,
             menu_pick: None,
+            video: None,
             slideshow: None,
         }
     }
@@ -321,6 +325,7 @@ impl Viewer {
             },
             self.saving,
         ) + &format!(" compare={} {} {}", self.compare.mode.name(), self.faces.summary(), self.slideshow_summary())
+            + &self.video.as_ref().map(|v| format!(" {}", v.summary())).unwrap_or_default()
     }
 
     fn current_error(&self) -> Option<&LoadError> {
@@ -357,7 +362,8 @@ impl Viewer {
 
     /// Picture > Rotate, with the viewer open: the viewer's own edit log and undo stack.
     pub fn rotate_by(&mut self, turns: u8) {
-        if self.current_error().is_none() && !self.editing() {
+        // A video takes no rotation.
+        if self.current_error().is_none() && !self.editing() && self.video.is_none() {
             self.rotate(turns);
         }
     }
@@ -467,15 +473,25 @@ impl Viewer {
         // A photo that failed to load has nothing to star, rotate, delete or undo;
         // the keys are taken so they do nothing.
         let writable = self.current_error().is_none();
-        // Space plays and pauses a slideshow, so only Ctrl+8 stars there.
+        // Space plays and pauses a slideshow or a video, so only Ctrl+8 stars there.
         let space = pressed(Modifiers::NONE, Key::Space);
         let star = pressed(Modifiers::COMMAND, Key::Num8);
+        let is_video = self.video.is_some();
         if space && slide {
             if let Some(show) = self.slideshow.as_mut() {
                 show.toggle();
             }
+        } else if space && is_video {
+            if let Some(player) = self.video.as_mut() {
+                player.toggle();
+            }
         }
-        if ((space && !slide) || star) && writable {
+        if pressed(Modifiers::NONE, Key::M) {
+            if let Some(player) = self.video.as_mut() {
+                player.toggle_mute();
+            }
+        }
+        if ((space && !slide && !is_video) || star) && writable {
             self.toggle_star(lib);
         }
         if pressed(Modifiers::NONE, Key::Delete) && writable {
@@ -486,7 +502,8 @@ impl Viewer {
         let rotate_cw = pressed(Modifiers::COMMAND, Key::R);
         let redo = pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | pressed(Modifiers::COMMAND, Key::Y);
         let undo = pressed(Modifiers::COMMAND, Key::Z);
-        if writable {
+        // A video takes no image edits.
+        if writable && !is_video {
             if rotate_ccw {
                 self.rotate(3);
             } else if rotate_cw {
@@ -670,6 +687,14 @@ impl Viewer {
         if self.seen_id != Some(id) {
             self.end_mode_for(self.seen_id);
             self.seen_id = Some(id);
+            self.video = None;
+            if self.row.kind == FileKind::Video {
+                match qicasa_core::api::library::file_abs_path(&self.state, id) {
+                    // A slideshow plays a video only while the show plays; the viewer plays it at once.
+                    Ok(path) => self.video = Some(video::Player::open(id, path.into(), self.slideshow.as_ref().is_none_or(|s| s.playing))),
+                    Err(e) => eprintln!("[egui] viewer: no path for video {id}: {e}"),
+                }
+            }
             self.zp.reset();
             self.exif = None;
             self.edits.clear();
@@ -698,7 +723,8 @@ impl Viewer {
             let Some(&id) = self.ids.get(at) else { continue };
             keep.insert(id);
             let row = self.row_in(lib, id).or_else(|| self.rows.get(&id));
-            if let Some(row) = row {
+            // A video has no rendered image to load; its player starts when it is current.
+            if let Some(row) = row.filter(|r| r.kind != FileKind::Video) {
                 wanted.push((id, key_of(row)));
             }
         }
@@ -755,9 +781,15 @@ impl Viewer {
             self.start_loads(lib);
         }
         self.update_shown();
+        if let Some(player) = self.video.as_mut() {
+            // Decode no larger than the screen, in pixels.
+            let screen = ctx.content_rect().size() * ctx.pixels_per_point();
+            player.update(&ctx, (screen.x.min(3840.0) as u32, screen.y.min(2160.0) as u32));
+        }
         self.faces.poll();
         self.faces.follow(self.row.id, lib.people_events);
-        if self.slideshow.is_none() {
+        // A video's details come from its row; reading EXIF would load the whole file.
+        if self.slideshow.is_none() && self.video.is_none() {
             self.request_info(&ctx);
         }
         self.drive_slideshow(&ctx, lib);
@@ -830,7 +862,9 @@ impl Viewer {
             self.laid_out = compare;
             self.zp.reset();
         }
-        if let Some((tex, size)) = self.display().map(|(t, s, _)| (t.clone(), s)) {
+        if self.video.is_some() {
+            self.video_area(ui, &painter, area, &resp, menu);
+        } else if let Some((tex, size)) = self.display().map(|(t, s, _)| (t.clone(), s)) {
             let wrap = self.layer_wrap(size, area_size, compare);
             if resp.hovered() && !slide {
                 let zoom = ui.input(|i| i.zoom_delta());
@@ -927,6 +961,43 @@ impl Viewer {
         }
     }
 
+    /// The current video: its picture fitted to the area, and its controls when the pointer is over it.
+    fn video_area(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, area: Rect, resp: &egui::Response, menu: &[crate::commands::Entry]) {
+        let slide = self.slideshow.is_some();
+        let Some(player) = self.video.as_mut() else { return };
+        let fitted = player.frame_size().map(|size| {
+            let fit = if slide { fit_size_upscaled(size, area.size()) } else { fit_size(size, area.size()) };
+            wrap_rect(fit, area.size()).translate(area.min.to_vec2())
+        });
+        if let (Some(rect), Some(tex)) = (fitted, player.texture()) {
+            paint_photo(painter, tex.id(), rect, None);
+        } else if let Some(text) = player.status_text() {
+            video::paint_status(painter, area, &text);
+        } else if self.since.elapsed() > SPINNER_DELAY {
+            let r = Rect::from_center_size(area.center(), Vec2::splat(28.0));
+            egui::Spinner::new().size(28.0).color(TEXT_MUTED).paint_at(ui, r);
+        }
+        // In a slideshow the show's own bar is the control; elsewhere the video's bar shows
+        // while the pointer is over the video or it is paused.
+        let mut on_controls = false;
+        if !slide && (ui.rect_contains_pointer(area) || !player.is_playing()) {
+            on_controls = player.controls(ui, area);
+        }
+        if resp.clicked() && !on_controls && !slide {
+            player.toggle();
+        }
+        if resp.secondary_clicked() {
+            self.menu_armed = resp.interact_pointer_pos().is_some_and(|p| fitted.is_some_and(|r| r.contains(p)));
+        }
+        if self.menu_armed {
+            resp.context_menu(|ui| {
+                if let Some(cmd) = crate::menu_ui::show(ui, menu) {
+                    self.menu_pick = Some(cmd);
+                }
+            });
+        }
+    }
+
     fn delete_modal(&mut self, ctx: &egui::Context) {
         let spec = crate::modal::Spec { title: "Delete photo", width: 340.0, buttons: &crate::modal::YES_NO, enter: Some(0) };
         match crate::modal::show(ctx, egui::Id::unique("viewer_delete"), &spec, |ui| {
@@ -993,6 +1064,7 @@ mod tests {
 
     fn row(id: i64, kind: FileKind) -> FileRow {
         FileRow {
+            duration_ms: None,
             id,
             name: format!("{id}.jpg"),
             mtime: 0,
@@ -1034,5 +1106,9 @@ mod tests {
         assert_eq!((ids(&rows), at), (vec![1, 3], 1));
         assert!(viewable(list.clone(), 9).is_none());
         assert!(viewable(vec![row(5, FileKind::Unsupported)], 0).is_none());
+        // Videos stay in the list and open where they are.
+        let list = vec![row(1, FileKind::Video), row(2, FileKind::Unsupported), row(3, FileKind::Video)];
+        let (rows, at) = viewable(list, 2).unwrap();
+        assert_eq!((ids(&rows), at), (vec![1, 3], 1));
     }
 }

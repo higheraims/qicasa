@@ -183,7 +183,7 @@ mod tests {
     }
 
     fn row(path: &str, count: i64, date: Option<i64>, recent: Option<i64>) -> SectionRow {
-        SectionRow { folder_id: 0, path: path.to_owned(), count, display_name: None, date, recent, description: None, hidden: false }
+        SectionRow { folder_id: 0, path: path.to_owned(), count, display_name: None, date, recent, description: None, hidden: false, videos: 0 }
     }
 
     fn paths(rows: &[SectionRow], order: SectionOrder, reverse: bool, roots: &[&str]) -> Vec<String> {

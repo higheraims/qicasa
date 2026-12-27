@@ -845,7 +845,7 @@ fn process_one(
                 decoded = Some(img);
                 state
             };
-            let ingest = FileIngest { id: candidate.id, hash: hash.clone(), taken_at, width, height, orientation, lat, lon, keywords, thumb_state };
+            let ingest = FileIngest { duration_ms: None, id: candidate.id, hash: hash.clone(), taken_at, width, height, orientation, lat, lon, keywords, thumb_state };
             if let Err(e) = db.update_file_ingest(ingest) {
                 eprintln!("[faces] update_file_ingest error for {}: {e}", file_path.display());
             }

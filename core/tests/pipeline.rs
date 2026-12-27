@@ -121,6 +121,7 @@ fn rename_detection_re_associates_row() {
     let old_id = ids[0];
     let hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
     db.update_file_ingest(FileIngest {
+        duration_ms: None,
         id: old_id,
         hash: hash.into(),
         taken_at: None,
@@ -160,6 +161,7 @@ fn rename_detection_re_associates_row() {
     // find_file_by_hash, gets None (old row already deleted), then does a normal
     // update_file_ingest on the new row.
     db.update_file_ingest(FileIngest {
+        duration_ms: None,
         id: new_id,
         hash: hash.into(),
         taken_at: None,
@@ -507,6 +509,7 @@ fn disposable_cache_invariant_rating_survives_db_deletion() {
     .unwrap();
 
     db.update_file_ingest(FileIngest {
+        duration_ms: None,
         id: db.list_files(folder_id).unwrap()[0].id,
         hash: hash.clone(),
         taken_at: None,
@@ -633,6 +636,7 @@ fn set_rating_then_reconcile_is_noop() {
     let file_id = ids[0];
 
     db.update_file_ingest(FileIngest {
+        duration_ms: None,
         id: file_id,
         hash: hash.clone(),
         taken_at: None, width: Some(4), height: Some(3), orientation: None,
@@ -733,4 +737,53 @@ fn run_scan_applies_sidecar_meta_on_fresh_db() {
         "rating from the sidecar must survive a fresh-cache rescan"
     );
     assert_eq!(files[0].caption.as_deref(), Some("hello"));
+}
+
+/// Videos are opt-in: with the setting off a scan leaves video files out of
+/// the library entirely; turned on, the next scan indexes them and their
+/// hash is the partial video hash; turned off again, the next scan removes them.
+///
+/// The only test in this binary that writes a video file, so flipping the
+/// process-wide flag cannot change what a test running alongside it sees.
+#[test]
+fn run_scan_includes_videos_only_when_turned_on() {
+    use qicasa_core::scanner::{run_scan, NoopEmitter};
+    use qicasa_core::video;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.jpg"), make_tiny_jpeg(1, 2, 3)).unwrap();
+    std::fs::write(root.join("clip.mp4"), b"not really a video").unwrap();
+
+    let db = Db::open(&dir.path().join("library.db")).unwrap();
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir(&cache_dir).unwrap();
+    let root_id = db.add_root(&root, None).unwrap();
+    let scan = || run_scan(db.clone(), NoopEmitter, root_id, root.clone(), cache_dir.clone(), None, None, std::collections::HashSet::new());
+    let names = || {
+        let folder = db.list_folders().unwrap().into_iter().find(|f| f.path == qicasa_core::pathkey::to_key(&root)).unwrap();
+        let mut files = db.list_files(folder.id).unwrap();
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        files
+    };
+
+    video::set_included(false);
+    scan();
+    assert_eq!(names().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a.jpg"]);
+
+    video::set_included(true);
+    scan();
+    let files = names();
+    assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a.jpg", "clip.mp4"]);
+    assert_eq!(files[1].kind, FileKind::Video);
+    let section = db.list_library_sections().unwrap().into_iter().find(|s| s.path == qicasa_core::pathkey::to_key(&root)).unwrap();
+    assert_eq!((section.count, section.videos), (2, 1));
+    // A scan hashes nothing; the on-demand hash of a video is the partial one.
+    let expected = video::partial_hash(&root.join("clip.mp4")).unwrap();
+    assert_eq!(qicasa_core::scanner::ensure_hash(&db, files[1].id).ok(), Some(expected));
+
+    video::set_included(false);
+    scan();
+    assert_eq!(names().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a.jpg"]);
 }

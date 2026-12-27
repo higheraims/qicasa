@@ -42,17 +42,24 @@ impl Viewer {
             }
             ui.add_space(SECTION_GAP - 6.0);
 
-            self.edit_tools(ui, writable);
-            ui.add_space(SECTION_GAP - 6.0);
+            // A video takes none of the image edits and has no histogram.
+            let is_video = self.video.is_some();
+            if !is_video {
+                self.edit_tools(ui, writable);
+                ui.add_space(SECTION_GAP - 6.0);
+            }
 
             self.caption_box(ui, lib, writable && !self.editing());
             ui.add_space(SECTION_GAP - 6.0);
 
-            self.histogram_section(ui);
-            ui.add_space(SECTION_GAP - 6.0);
+            if !is_video {
+                self.histogram_section(ui);
+                ui.add_space(SECTION_GAP - 6.0);
+            }
 
-            section_heading(ui, "EXIF");
-            let clicks = exif_rows(ui, &self.row, self.exif.as_ref().filter(|e| e.id == self.row.id));
+            let video_details = is_video.then(|| video_details(&self.row));
+            section_heading(ui, if is_video { "DETAILS" } else { "EXIF" });
+            let clicks = exif_rows(ui, &self.row, video_details.as_ref().or(self.exif.as_ref().filter(|e| e.id == self.row.id)));
             if let Some((lat, lon)) = clicks.show_on_map {
                 self.show_on_map = Some((self.row.id, lat, lon));
             }
@@ -343,6 +350,30 @@ fn rows(row: &FileRow, exif: &ExifInfo, place: Option<&str>) -> Vec<(String, Val
     rows
 }
 
+/// A video's rows, from what the scan read with ffprobe: the file itself is not read again.
+fn video_details(row: &FileRow) -> ExifData {
+    let mut other = Vec::new();
+    if let (Some(w), Some(h)) = (row.width, row.height) {
+        other.push(("Dimensions".to_owned(), format!("{w} \u{d7} {h}")));
+    }
+    if let Some(d) = row.duration_ms {
+        other.push(("Length".to_owned(), crate::style::format_duration(d)));
+    }
+    let info = ExifInfo {
+        make: None,
+        model: None,
+        lens: None,
+        exposure: None,
+        aperture: None,
+        iso: None,
+        focal_length: None,
+        datetime: row.taken_at.map(format_taken),
+        gps: None,
+        other,
+    };
+    ExifData { id: row.id, info: Box::new(info), place: None }
+}
+
 /// `ms` as `YYYY-MM-DD HH:MM:SS`.
 fn format_taken(ms: i64) -> String {
     use time::format_description::{self, BorrowedFormatItem};
@@ -429,6 +460,7 @@ mod tests {
 
     fn plain_row() -> FileRow {
         FileRow {
+            duration_ms: None,
             id: 1,
             name: "a.jpg".into(),
             mtime: 0,

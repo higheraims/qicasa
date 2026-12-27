@@ -322,6 +322,8 @@ pub struct MenuCtx {
     pub located: bool,
     /// How many of the targets have edits.
     pub edited: usize,
+    /// How many of the targets are videos, which take no image edits.
+    pub videos: usize,
     pub can_undo_rotate: bool,
     pub can_redo_rotate: bool,
     /// The library page is up (the grid's selection is what the selection items act on).
@@ -407,6 +409,7 @@ impl MenuCtx {
             SelectAll | SelectStarred | InvertSelection if !self.grid_page => Avail::Off("Open the library first"),
             ClearSelection if self.selection == 0 || !self.grid_page => Avail::Off(NEED_PHOTO),
             OpenViewer if self.selection == 0 || !self.grid_page => Avail::Off(NEED_PHOTO),
+            RotateCw | RotateCcw | PasteEffects if self.videos > 0 => Avail::Off("Not available for videos"),
             // Moving photos to a new folder belongs to the folder view alone.
             MoveToNewFolder | SplitFolder if !self.library_page => Avail::Off("Only in the folder view"),
             DateByDay(_) | DateOldestFirst(_) if self.view != Some(crate::order::FolderView::Date) => Avail::Off("Only in the Date view"),
@@ -907,6 +910,22 @@ pub fn shortcut_rows() -> Vec<(Section, String, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn videos_take_no_image_edits() {
+        let ok = |a: Avail| matches!(a, Avail::Ok);
+        let photos = MenuCtx { targets: 2, selection: 2, grid_page: true, library_page: true, copied: true, ..MenuCtx::default() };
+        for cmd in [Command::RotateCw, Command::RotateCcw, Command::PasteEffects, Command::OpenViewer, Command::ToggleStar, Command::Export] {
+            assert!(ok(photos.avail(cmd)), "{cmd:?} with photos only");
+        }
+        let mixed = MenuCtx { videos: 1, ..photos };
+        for cmd in [Command::RotateCw, Command::RotateCcw, Command::PasteEffects] {
+            assert!(!ok(mixed.avail(cmd)), "{cmd:?} with a video");
+        }
+        for cmd in [Command::ToggleStar, Command::Export, Command::ContactSheet, Command::Trash, Command::OpenViewer] {
+            assert!(ok(mixed.avail(cmd)), "{cmd:?} with a video");
+        }
+    }
 
     fn all_bindings() -> Vec<&'static Binding> {
         PRIMARY.iter().chain(ALIASES).collect()

@@ -1900,6 +1900,7 @@ mod tests {
         let folder_id = db.list_folders().unwrap()[0].id;
         let exif_id = db.list_files(folder_id).unwrap().iter().find(|f| f.name == "exif.jpg").unwrap().id;
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             id: exif_id,
             hash: "h-exif".into(),
             taken_at: None,

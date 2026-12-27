@@ -199,10 +199,12 @@ pub async fn immich_import<E: ScanEmitter>(
     let by_id: HashMap<&str, &crate::immich::AssetSummary> =
         detail.assets.iter().map(|a| (a.id.as_str(), a)).collect();
 
+    let import_videos = state.videos.lock().unwrap().immich_import_videos;
     let mut report = crate::immich::ImmichImportReport::default();
     let mut items = Vec::with_capacity(asset_ids.len());
     for asset_id in &asset_ids {
         match by_id.get(asset_id.as_str()) {
+            Some(asset) if !import_videos && asset.kind == "VIDEO" => report.videos_left_out += 1,
             Some(asset) => items.push(crate::immich::ImportItem {
                 asset_id: asset.id.clone(),
                 original_file_name: asset.original_file_name.clone(),

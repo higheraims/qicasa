@@ -120,11 +120,17 @@ fn label_text(source: &ExportSource, mode: LabelMode) -> String {
 
 /// Render the cell picture for one source, fitted inside `cell` x `cell`.
 fn render_cell(source: &ExportSource, cell: u32) -> Result<RgbImage, String> {
-    let bytes = std::fs::read(&source.path).map_err(|e| e.to_string())?;
     let name = source.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = crate::thumbnails::ext_of(&name).to_owned();
-    let out = render_edited(&bytes, &ext, &source.edits, Some(cell)).map_err(|e| format!("{e:?}"))?;
-    let rgb = out.image.to_rgb8();
+    // A video's cell is its poster frame, the same one the grid shows.
+    let image = if crate::video::is_video_ext(&ext) {
+        let duration = crate::video::probe(&source.path).ok().and_then(|p| p.duration_ms);
+        crate::video::poster(&source.path, crate::video::poster_time_ms(duration), cell).map_err(|e| e.to_string())?
+    } else {
+        let bytes = std::fs::read(&source.path).map_err(|e| e.to_string())?;
+        render_edited(&bytes, &ext, &source.edits, Some(cell)).map_err(|e| format!("{e:?}"))?.image
+    };
+    let rgb = image.to_rgb8();
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return Err("empty image".into());

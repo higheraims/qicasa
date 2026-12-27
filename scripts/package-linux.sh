@@ -123,7 +123,8 @@ else
   glibc="$(objdump -T "$bin" "$ort/libonnxruntime.so.1" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1)"
   pkgs=(libegl1 libgl1 libfontconfig1 libwayland-client0 libwayland-egl1 libx11-6 libx11-xcb1 libxcb1
     libxcursor1 libxi6 libxrender1 libxkbcommon0 libxkbcommon-x11-0)
-  depends="libc6 (>= $glibc), libgcc-s1, libstdc++6, libdbus-1-3$(printf ', %s' "${pkgs[@]}")"
+  # libasound2 is linked for video sound; Ubuntu 24.04's libasound2t64 provides that name.
+  depends="libc6 (>= $glibc), libgcc-s1, libstdc++6, libdbus-1-3, libasound2$(printf ', %s' "${pkgs[@]}")"
   # Debian keeps licences in the doc folder; the copyright file points at them.
   cp "$root/LICENSE" "$docdir/copyright"
   install -d "$stage/DEBIAN"

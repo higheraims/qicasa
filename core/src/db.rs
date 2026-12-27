@@ -27,8 +27,9 @@ use crate::types::{FileIngest, FileKind, FileQuick, FileRow, FileStat, SidecarMe
 //
 // v11: folders.hidden, mirrored from the sidecar folder object. v12:
 // files.place, nearest GeoNames city, cached at ingest. v13: salvaged_hashes,
-// content hashes carried across a wipe.
-const CURRENT_VERSION: i64 = 13;
+// content hashes carried across a wipe. v14: files.duration_ms, a video's
+// length; kind 2 is a video.
+const CURRENT_VERSION: i64 = 14;
 
 const SCHEMA_SQL: &str = "
 -- Filled only by open_or_recreate from the DB it is about to wipe. The stat
@@ -98,6 +99,8 @@ CREATE TABLE files (
   -- range, NULL when there are no coordinates. Recomputed by `refresh_place`
   -- wherever lat/lon/user_lat/user_lon change.
   place        TEXT,
+  -- A video's length from ffprobe; NULL for a photo.
+  duration_ms  INTEGER,
   UNIQUE (folder_id, name)
 );
 CREATE INDEX files_hash     ON files(hash);
@@ -261,6 +264,8 @@ pub struct SectionRow {
     pub folder_id: i64,
     pub path: String,
     pub count: i64,
+    /// How many of `count` are videos.
+    pub videos: i64,
     /// `folders.display_name` -- the sidecar `folder.name` override, cached.
     pub display_name: Option<String>,
     /// `COALESCE(folder date_override, MIN(photo date_override or taken_at))`.
@@ -1547,7 +1552,7 @@ fn db_update_file_ingest(conn: &Connection, fi: FileIngest) -> rusqlite::Result<
 fn db_update_file_ingest_row(conn: &Connection, fi: FileIngest) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE files SET hash=?1, taken_at=?2, width=?3, height=?4,
-                          orientation=?5, thumb_state=?6, lat=?7, lon=?8
+                          orientation=?5, thumb_state=?6, lat=?7, lon=?8, duration_ms=?10
          WHERE id=?9",
         params![
             fi.hash,
@@ -1558,7 +1563,8 @@ fn db_update_file_ingest_row(conn: &Connection, fi: FileIngest) -> rusqlite::Res
             fi.thumb_state as i64,
             fi.lat,
             fi.lon,
-            fi.id
+            fi.id,
+            fi.duration_ms
         ],
     )?;
     refresh_place(conn, fi.id)
@@ -1636,7 +1642,8 @@ fn db_find_file_by_hash(conn: &Connection, hash: &str) -> rusqlite::Result<Optio
                 hash, width, height, orientation, edit_digest, COALESCE(user_lat, lat) AS lat, COALESCE(user_lon, lon) AS lon, hidden, date_override,
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = files.id AND ft.source = 0),
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = files.id AND ft.source = 1),
-         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END
+         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END,
+         duration_ms
          FROM files WHERE hash=?1 LIMIT 1",
     )?;
     let mut rows = stmt.query_map(params![hash], file_row_from_row)?;
@@ -1701,7 +1708,8 @@ fn db_list_files(conn: &Connection, folder_id: i64) -> rusqlite::Result<Vec<File
                 hash, width, height, orientation, edit_digest, COALESCE(user_lat, lat) AS lat, COALESCE(user_lon, lon) AS lon, hidden, date_override,
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 0),
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 1),
-         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END
+         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END,
+         duration_ms
          FROM files f WHERE f.folder_id=?1 AND {VISIBLE_FILE} ORDER BY name"
     ))?;
     let rows = stmt.query_map(params![folder_id], file_row_from_row)?;
@@ -1717,7 +1725,8 @@ fn db_list_files(conn: &Connection, folder_id: i64) -> rusqlite::Result<Vec<File
 const SECTION_ROW_SELECT: &str = "
 SELECT fo.id, fo.path, COUNT(f.id) c, fo.display_name,
        COALESCE(fo.date_override, MIN(COALESCE(f.date_override, f.taken_at))) AS date,
-       MAX(f.mtime) AS recent, fo.description, fo.hidden
+       MAX(f.mtime) AS recent, fo.description, fo.hidden,
+       COALESCE(SUM(f.kind = 2), 0) AS videos
 FROM folders fo
 JOIN files f ON f.folder_id = fo.id AND (show_hidden() OR (f.hidden = 0 AND fo.hidden = 0))
 ";
@@ -1732,6 +1741,7 @@ fn section_row_from_row(r: &rusqlite::Row) -> rusqlite::Result<SectionRow> {
         recent: r.get(5)?,
         description: r.get(6)?,
         hidden: r.get(7)?,
+        videos: r.get(8)?,
     })
 }
 
@@ -1760,7 +1770,8 @@ fn db_list_files_ordered(conn: &Connection, folder_id: i64) -> rusqlite::Result<
                 hash, width, height, orientation, edit_digest, COALESCE(user_lat, lat) AS lat, COALESCE(user_lon, lon) AS lon, hidden, date_override,
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 0),
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 1),
-         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END
+         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END,
+         duration_ms
          FROM files f WHERE f.folder_id=?1 AND {VISIBLE_FILE}
          ORDER BY COALESCE(date_override, taken_at) IS NULL, COALESCE(date_override, taken_at) ASC, name ASC"
     ))?;
@@ -1819,7 +1830,8 @@ fn db_files_by_hashes(
                     hash, width, height, orientation, edit_digest, COALESCE(user_lat, lat) AS lat, COALESCE(user_lon, lon) AS lon, hidden, date_override,
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 0),
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 1),
-         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END
+         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END,
+         duration_ms
              FROM files f WHERE f.hash IN ({placeholders}) AND {VISIBLE_FILE} ORDER BY id"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -1846,7 +1858,8 @@ fn db_files_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<HashMap<i
                     hash, width, height, orientation, edit_digest, COALESCE(user_lat, lat) AS lat, COALESCE(user_lon, lon) AS lon, hidden, date_override,
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 0),
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 1),
-         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END
+         CASE WHEN user_lat IS NOT NULL THEN loc_source WHEN lat IS NOT NULL THEN 'exif' END,
+         duration_ms
              FROM files f WHERE f.id IN ({placeholders}) AND {VISIBLE_FILE}"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -2303,7 +2316,8 @@ fn db_subtree_previews(
                 f.kind, f.thumb_state, f.hash, f.width, f.height, f.orientation, f.edit_digest, COALESCE(f.user_lat, f.lat) AS lat, COALESCE(f.user_lon, f.lon) AS lon, f.hidden, f.date_override,
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 0),
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 1),
-         CASE WHEN f.user_lat IS NOT NULL THEN f.loc_source WHEN f.lat IS NOT NULL THEN 'exif' END
+         CASE WHEN f.user_lat IS NOT NULL THEN f.loc_source WHEN f.lat IS NOT NULL THEN 'exif' END,
+         f.duration_ms
          FROM files f
          JOIN folders fo ON fo.id = f.folder_id
          WHERE fo.path = ?1
@@ -2378,7 +2392,8 @@ fn db_search_files(conn: &Connection, filter: SearchFilter) -> rusqlite::Result<
                 f.kind, f.thumb_state, f.hash, f.width, f.height, f.orientation, f.edit_digest, COALESCE(f.user_lat, f.lat) AS lat, COALESCE(f.user_lon, f.lon) AS lon, f.hidden, f.date_override,
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 0),
          (SELECT group_concat(tag, char(31)) FROM file_tags ft WHERE ft.file_id = f.id AND ft.source = 1),
-         CASE WHEN f.user_lat IS NOT NULL THEN f.loc_source WHEN f.lat IS NOT NULL THEN 'exif' END
+         CASE WHEN f.user_lat IS NOT NULL THEN f.loc_source WHEN f.lat IS NOT NULL THEN 'exif' END,
+         f.duration_ms
          FROM files f",
     );
 
@@ -2489,6 +2504,7 @@ fn file_row_from_row(r: &rusqlite::Row) -> rusqlite::Result<FileRow> {
         tags: split_tags(r.get::<_, Option<String>>(17)?),
         file_tags: split_tags(r.get::<_, Option<String>>(18)?),
         location_source: r.get(19)?,
+        duration_ms: r.get(20)?,
     })
 }
 
@@ -2973,6 +2989,7 @@ mod tests {
 
         // Ingest the file so we have a hash to verify preservation.
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: file_id,
             hash: "cafebabe".into(),
@@ -3143,6 +3160,7 @@ mod tests {
 
         // Ingest only the first.
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[0],
             hash: "aabbcc".into(),
@@ -3208,6 +3226,7 @@ mod tests {
             .unwrap();
 
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[0],
             hash: "deadbeef01".into(),
@@ -3257,6 +3276,7 @@ mod tests {
 
         for (id, hash) in [(ids[0], "aaaa"), (ids[1], "bbbb"), (ids[2], "bbbb")] {
             db.update_file_ingest(FileIngest {
+                duration_ms: None,
                 keywords: Vec::new(),
                 id,
                 hash: hash.into(),
@@ -3356,6 +3376,7 @@ mod tests {
 
         // Quality-pass another file (sets hash → no longer hash IS NULL).
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[1],
             hash: "cafecafe01234567890123456789012345678901".into(),
@@ -3563,6 +3584,7 @@ mod tests {
 
         // Set c to Generated (via ingest).
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[2],
             hash: "cafecafe01234567890123456789012345678901".into(),
@@ -3593,6 +3615,7 @@ mod tests {
             }])
             .unwrap();
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[0],
             hash: "deadbeef01234567890123456789012345678901".into(),
@@ -3643,6 +3666,7 @@ mod tests {
             thumb_state: ThumbState::EmbeddedShown,
         }).unwrap();
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[2],
             hash: "aaaa000000000000000000000000000000000001".into(),
@@ -3757,6 +3781,7 @@ mod tests {
 
         // After ingest: hash is set, state is Generated.
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: file_id,
             hash: "aabbccddeeff00112233445566778899aabbccdd".into(),
@@ -4113,6 +4138,7 @@ mod tests {
 
         // Advance "second.jpg" to Generated — must not change order.
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[1],
             hash: "aaaa000000000000000000000000000000000002".into(),
@@ -4186,6 +4212,7 @@ mod tests {
                 .collect(),
         ).unwrap();
         let ingest = |id: i64, hash: &str, gps: Option<(f64, f64)>| FileIngest {
+            duration_ms: None,
             id, hash: hash.into(), taken_at: None, width: None, height: None, orientation: None,
             lat: gps.map(|g| g.0), lon: gps.map(|g| g.1), keywords: Vec::new(), thumb_state: ThumbState::Generated,
         };
@@ -4230,6 +4257,7 @@ mod tests {
             FileStat { folder_id, name: "b.jpg".into(), size: 2, mtime: 2, kind: FileKind::SupportedImage },
         ]).unwrap();
         let ingest = |id: i64, hash: &str, gps: Option<(f64, f64)>| FileIngest {
+            duration_ms: None,
             id, hash: hash.into(), taken_at: None, width: None, height: None, orientation: None,
             lat: gps.map(|g| g.0), lon: gps.map(|g| g.1), keywords: Vec::new(), thumb_state: ThumbState::Generated,
         };
@@ -4280,6 +4308,7 @@ mod tests {
             FileStat { folder_id, name: "b.jpg".into(), size: 2, mtime: 2, kind: FileKind::SupportedImage },
         ]).unwrap();
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             id: ids[0], hash: "aaaa".into(), taken_at: None, width: None, height: None, orientation: None,
             lat: None, lon: None, keywords: vec!["kwtokentag".into(), "second tag".into()], thumb_state: ThumbState::Generated,
         }).unwrap();
@@ -4311,6 +4340,7 @@ mod tests {
 
         // Re-ingest with no keywords clears the file-sourced tags only.
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             id: ids[0], hash: "aaaa".into(), taken_at: None, width: None, height: None, orientation: None,
             lat: None, lon: None, keywords: Vec::new(), thumb_state: ThumbState::Generated,
         }).unwrap();
@@ -4355,6 +4385,7 @@ mod tests {
             FileStat { folder_id, name: "b.jpg".into(), size: 2, mtime: 2, kind: FileKind::SupportedImage },
         ]).unwrap();
         let ingest = |id: i64, hash: &str, taken_at: i64| FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id, hash: hash.into(), taken_at: Some(taken_at), width: None, height: None, orientation: None,
             lat: None, lon: None, thumb_state: ThumbState::Generated,
@@ -4512,6 +4543,7 @@ mod tests {
             FileStat { folder_id, name: "b.jpg".into(), size: 2, mtime: 2, kind: FileKind::SupportedImage },
         ]).unwrap();
         let ingest = |id: i64, hash: &str, gps: Option<(f64, f64)>| FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id, hash: hash.into(), taken_at: None, width: None, height: None, orientation: None,
             lat: gps.map(|g| g.0), lon: gps.map(|g| g.1), thumb_state: ThumbState::Generated,
@@ -5094,6 +5126,7 @@ mod tests {
 
         // c → Generated (2) via ingest
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[2],
             hash: "aabbcc0000000000000000000000000000000001".into(),
@@ -5115,6 +5148,7 @@ mod tests {
         // Thumb-state changes must NOT reorder the set (the flashing-tiles bug):
         // generate a thumb for b and assert identical order.
         db.update_file_ingest(FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids[1],
             hash: "aabbcc0000000000000000000000000000000002".into(),

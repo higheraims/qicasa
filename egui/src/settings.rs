@@ -1,12 +1,15 @@
 //! Tools > Settings: the Immich connection, the Name tags
-//! (face detection) options, and the Places options. Every setting
+//! (face detection) options, videos, and the Places options. Every setting
 //! is here, with its save rule:
 //!
 //! - Immich: Save, and Test connection (which saves first). The API key box is
 //!   write-only: left alone keeps the stored key, typing or Clear changes it.
+//!   The Import videos box saves at once.
 //! - Name tags: the checkbox, both sliders, the Picasa data folder and the
 //!   re-cluster button save or act at once; the status line refreshes every 5 s.
 //!   A slider saves when released (not each step of a drag).
+//! - Videos: the box saves at once, and once saved every online root is
+//!   rescanned so video files come into the library or leave it.
 //! - Places: the online-tiles box saves at once, the three text fields on Save,
 //!   and the tile cache can be cleared.
 //!
@@ -23,6 +26,7 @@ use qicasa_core::api::places::TileCacheInfo;
 use qicasa_core::faces::db::{FacesStatus, ReclusterResult};
 use qicasa_core::faces::FacesConfig;
 use qicasa_core::places::PlacesConfig;
+use qicasa_core::video::{Tools, VideoConfig};
 
 use crate::modal::{self, Outcome, Spec};
 use crate::ops::Env;
@@ -40,6 +44,8 @@ pub struct Out {
     pub places_changed: bool,
     /// Browse was pressed: open the folder picker for the Picasa data folder.
     pub browse: bool,
+    /// Include videos changed and was saved: rescan every online root.
+    pub rescan_all: bool,
 }
 
 enum Msg {
@@ -56,6 +62,10 @@ enum Msg {
     PlacesSaved(Result<PlacesConfig, String>),
     Cache(Option<TileCacheInfo>),
     CacheCleared(Result<(), String>),
+    Videos(Result<VideoConfig, String>),
+    /// A save answered; the previous config comes back so a failure can restore it.
+    VideosSaved(Result<VideoConfig, String>, VideoConfig),
+    Tools(Tools),
 }
 
 enum Probe {
@@ -108,6 +118,11 @@ pub struct SettingsDlg {
     cache: Option<TileCacheInfo>,
     places_error: Option<String>,
     places_changed: bool,
+    // Videos
+    videos: Option<VideoConfig>,
+    videos_error: Option<String>,
+    rescan_all: bool,
+    tools: Option<Tools>,
 }
 
 impl SettingsDlg {
@@ -139,6 +154,10 @@ impl SettingsDlg {
             cache: None,
             places_error: None,
             places_changed: false,
+            videos: None,
+            videos_error: None,
+            rescan_all: false,
+            tools: None,
         };
         dlg.run(|env| {
             Msg::Immich(if no_keyring() {
@@ -149,6 +168,8 @@ impl SettingsDlg {
         });
         dlg.run(|env| Msg::Faces(api::faces::faces_get_config(&env.state)));
         dlg.run(|env| Msg::Places(api::places::places_get_config(&env.state)));
+        dlg.run(|env| Msg::Videos(api::videos::videos_get_config(&env.state)));
+        dlg.run(|_| Msg::Tools(api::videos::videos_tools()));
         dlg.load_cache();
         dlg
     }
@@ -184,6 +205,16 @@ impl SettingsDlg {
         change(&mut next);
         self.faces = Some(next.clone());
         self.run(move |env| Msg::FacesSaved(api::faces::faces_set_config(&env.state, &env.emitter, next), prev));
+    }
+
+    /// Change the video settings now and save them; a failed save puts the old ones back.
+    fn update_videos(&mut self, change: impl FnOnce(&mut VideoConfig)) {
+        let Some(prev) = self.videos.clone() else { return };
+        let mut next = prev.clone();
+        change(&mut next);
+        self.videos = Some(next.clone());
+        self.videos_error = None;
+        self.run(move |env| Msg::VideosSaved(api::videos::videos_set_config(&env.state, next), prev));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -239,6 +270,18 @@ impl SettingsDlg {
                 Msg::Places(Err(e)) => self.places_error = Some(e),
                 Msg::PlacesSaved(Err(e)) => self.places_error = Some(e),
                 Msg::Cache(c) => self.cache = c,
+                Msg::Videos(Ok(c)) => self.videos = Some(c),
+                Msg::Tools(t) => self.tools = Some(t),
+                Msg::Videos(Err(e)) => self.videos_error = Some(e),
+                Msg::VideosSaved(Ok(c), prev) => {
+                    // Rescan only after the write, so the scan sees the new setting.
+                    self.rescan_all |= c.include_videos != prev.include_videos;
+                    self.videos = Some(c);
+                }
+                Msg::VideosSaved(Err(e), prev) => {
+                    self.videos_error = Some(e);
+                    self.videos = Some(prev);
+                }
                 Msg::CacheCleared(r) => {
                     if let Err(e) = r {
                         self.places_error = Some(e);
@@ -318,6 +361,8 @@ impl SettingsDlg {
                 section_gap(ui);
                 self.faces_section(ui, &mut out);
                 section_gap(ui);
+                self.videos_section(ui);
+                section_gap(ui);
                 self.places_section(ui);
             });
         });
@@ -325,6 +370,7 @@ impl SettingsDlg {
             out.close = true;
         }
         out.places_changed = std::mem::take(&mut self.places_changed);
+        out.rescan_all = std::mem::take(&mut self.rescan_all);
         out
     }
 
@@ -370,6 +416,35 @@ impl SettingsDlg {
                 }
             }
             _ => {}
+        }
+        ui.add_space(6.0);
+        let loaded = self.videos.is_some();
+        let mut import = self.videos.as_ref().is_some_and(|c| c.immich_import_videos);
+        if ui.add_enabled(loaded, egui::Checkbox::new(&mut import, RichText::new("Import videos").size(12.0).color(TEXT))).changed() {
+            self.update_videos(|c| c.immich_import_videos = import);
+        }
+        ui.add(egui::Label::new(RichText::new("Off by default: an import leaves an album's videos on the server.").size(11.0).color(TEXT_MUTED)).wrap());
+    }
+
+    // ── Videos ──────────────────────────────────────────────────────────────
+
+    fn videos_section(&mut self, ui: &mut egui::Ui) {
+        title(ui, "Videos");
+        let loaded = self.videos.is_some();
+        let mut include = self.videos.as_ref().is_some_and(|c| c.include_videos);
+        if ui.add_enabled(loaded, egui::Checkbox::new(&mut include, RichText::new("Include videos").size(12.0).color(TEXT))).changed() {
+            self.update_videos(|c| c.include_videos = include);
+        }
+        ui.add(egui::Label::new(RichText::new("Off by default: qicasa leaves video files alone and never reads them. Changing this rescans your folders.").size(11.0).color(TEXT_MUTED)).wrap());
+        if let Some(e) = &self.videos_error {
+            status(ui, e, ERROR);
+        }
+        match &self.tools {
+            None => status(ui, "Looking for ffmpeg\u{2026}", TEXT_MUTED),
+            Some(t) => {
+                let (text, colour) = tools_line(t);
+                status(ui, &text, colour);
+            }
         }
     }
 
@@ -494,6 +569,23 @@ impl SettingsDlg {
 }
 
 // ── Pieces ──────────────────────────────────────────────────────────────────
+
+/// The Videos section's ffmpeg line: what is installed, and what it cannot
+/// decode of what phones record (H.264, and HEVC on iPhones).
+fn tools_line(t: &Tools) -> (String, egui::Color32) {
+    match (&t.ffmpeg, t.ffprobe) {
+        (None, _) => ("ffmpeg is not installed. Install it to see video thumbnails and lengths.".to_owned(), WARNING),
+        (Some(_), false) => ("ffprobe is not installed (it usually comes with ffmpeg). Videos will have no date or length.".to_owned(), WARNING),
+        (Some(v), true) => {
+            let missing: Vec<&str> = [(t.h264, "H.264"), (t.hevc, "HEVC")].into_iter().filter(|(ok, _)| !ok).map(|(_, n)| n).collect();
+            if missing.is_empty() {
+                (format!("ffmpeg {v}: decodes H.264 and HEVC."), TEXT_MUTED)
+            } else {
+                (format!("ffmpeg {v} cannot decode {}. Videos in that format get no thumbnail; a full ffmpeg build fixes this.", missing.join(" or ")), WARNING)
+            }
+        }
+    }
+}
 
 /// Test runs set `QICASA_NO_KEYRING=1` so nothing reaches the system keyring (a read can
 /// activate a secret service and raise an unlock prompt). Settings then shows "no key stored".

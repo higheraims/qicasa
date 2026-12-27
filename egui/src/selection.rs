@@ -373,6 +373,7 @@ mod tests {
 
     fn row(id: i64) -> FileRow {
         FileRow {
+            duration_ms: None,
             id,
             name: format!("{id}.jpg"),
             mtime: 0,

@@ -24,6 +24,9 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 # Native folder picker through the XDG desktop portal (so it
 # works on Wayland and under Flatpak). Async on tokio, not async-std, so no second runtime.
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
+# Sound for video playback (viewer/video.rs). Uses ALSA on Linux, so the
+# build needs alsa-lib-devel (Fedora) or libasound2-dev (Debian/Ubuntu).
+cpal = "0.18"
 
 # Windows: named pipe for the single-instance check (single.rs); a message box
 # for startup failures (fatal.rs).

@@ -167,6 +167,7 @@ mod tests {
 
     fn file(name: &str, taken_at: Option<i64>) -> FileRow {
         FileRow {
+            duration_ms: None,
             id: 1,
             name: name.into(),
             mtime: NEW_YEAR,
@@ -192,7 +193,7 @@ mod tests {
 
     fn section(id: i64, files: Option<Vec<FileRow>>) -> Section {
         let count = files.as_ref().map_or(0, Vec::len) as i64;
-        Section { row: SectionRow { folder_id: id, path: format!("/r/{id}"), count, display_name: None, date: None, recent: None, description: None, hidden: false }, files, parent: None }
+        Section { row: SectionRow { folder_id: id, path: format!("/r/{id}"), count, display_name: None, date: None, recent: None, description: None, hidden: false, videos: 0 }, files, parent: None }
     }
 
     fn names(sections: &[Section], g: &DateGroup) -> Vec<String> {

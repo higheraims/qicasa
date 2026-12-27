@@ -10,6 +10,7 @@ pub mod heic;
 pub mod immich;
 pub mod iptc;
 pub mod picasa;
+pub mod playback;
 pub mod pathkey;
 pub mod picasa_db3;
 pub mod places;
@@ -24,6 +25,7 @@ pub mod sidecar;
 pub mod state;
 pub mod thumbnails;
 pub mod types;
+pub mod video;
 pub mod watcher;
 
 pub use state::AppState;
@@ -53,15 +55,21 @@ pub fn ensure_file_hash(
     if let Some(h) = known_hash {
         return Ok(h);
     }
-    use sha1::{Digest, Sha1};
-    let bytes = std::fs::read(file_path)
-        .map_err(|e| format!("cannot read {}: {e}", file_path.display()))?;
-    let mut hasher = Sha1::new();
-    hasher.update(&bytes);
-    let hash = format!("{:x}", hasher.finalize());
+    let hash = file_hash(file_path).map_err(|e| format!("cannot read {}: {e}", file_path.display()))?;
     db.set_file_hash(file_id, hash.clone())
         .map_err(|e| format!("DB error persisting hash: {e}"))?;
     Ok(hash)
+}
+
+/// The content hash of the file at `path`: SHA-1 of the whole file, or for a
+/// video `video::partial_hash`, which reads only its two ends.
+pub fn file_hash(path: &Path) -> std::io::Result<String> {
+    if path.file_name().and_then(|n| n.to_str()).is_some_and(video::is_video_name) {
+        return video::partial_hash(path);
+    }
+    use sha1::{Digest, Sha1};
+    let bytes = std::fs::read(path)?;
+    Ok(format!("{:x}", Sha1::digest(&bytes)))
 }
 
 /// Parse an RFC 3339 timestamp (as stored in album JSON) into Unix ms for

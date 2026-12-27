@@ -2,31 +2,35 @@
 # scripts/fetch-onnxruntime.sh - download Microsoft's official ONNX Runtime
 # (x64, CPU) into third_party/onnxruntime/.
 #
-# Windows and Linux builds of qicasa load it at run time (core/Cargo.toml says
-# why), and the packages ship it beside the executable; the packaging scripts
-# copy it from here. `cargo run` and `cargo test` find it here through
-# QICASA_ORT_DIR, which .cargo/config.toml sets. macOS doesn't need this.
+# Windows, Linux and Intel Mac builds of qicasa load it at run time
+# (core/Cargo.toml says why), and the packages ship it with the executable;
+# the packaging scripts copy it from here. `cargo run` and `cargo test` find it
+# here through QICASA_ORT_DIR, which .cargo/config.toml sets. Apple Silicon
+# Macs don't need this.
+#
+# Intel Macs get 1.23.2, the last release Microsoft built for them.
 #
 # Usage:
-#   ./scripts/fetch-onnxruntime.sh [windows|linux]
+#   ./scripts/fetch-onnxruntime.sh [windows|linux|macos-x64]
 #
-# The platform defaults to the one this runs on. Fetching both is fine; they
-# sit side by side. Idempotent: nothing is fetched when the pinned version is
+# The platform defaults to the one this runs on. Fetching windows and linux
+# is fine; they sit side by side. macos-x64 is a different version, so it
+# replaces them (and they replace it). Idempotent: nothing is fetched when the pinned version is
 # already there. Each download is checked against the SHA-256 GitHub publishes
 # for it.
 
 set -euo pipefail
 
-VERSION="1.28.2"
-
 platform="${1:-}"
 if [[ -z "$platform" ]]; then
-  case "$(uname -s)" in
-    Linux) platform=linux ;;
+  case "$(uname -s)/$(uname -m)" in
+    Linux/*) platform=linux ;;
     MINGW*|MSYS*|CYGWIN*) platform=windows ;;
-    *) echo "no official ONNX Runtime needed on $(uname -s)" >&2; exit 0 ;;
+    Darwin/x86_64) platform=macos-x64 ;;
+    *) echo "no official ONNX Runtime needed on $(uname -s) $(uname -m)" >&2; exit 0 ;;
   esac
 fi
+VERSION="1.28.2"
 case "$platform" in
   windows)
     NAME="onnxruntime-win-x64-$VERSION"; EXT=zip
@@ -37,7 +41,13 @@ case "$platform" in
     SHA256="d7209b8751b27b862b0c76332c2e20e203396edb5dab700ecf4bb485cf147415"
     # Named by its soname; the archive's libonnxruntime.so.1 is a symlink.
     LIB=libonnxruntime.so.1; MEMBER="lib/libonnxruntime.so.$VERSION" ;;
-  *) echo "usage: $0 [windows|linux]" >&2; exit 2 ;;
+  macos-x64)
+    VERSION="1.23.2"
+    NAME="onnxruntime-osx-x86_64-$VERSION"; EXT=tgz
+    SHA256="d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6"
+    # The archive's libonnxruntime.dylib is a symlink to this.
+    LIB=libonnxruntime.dylib; MEMBER="lib/libonnxruntime.$VERSION.dylib" ;;
+  *) echo "usage: $0 [windows|linux|macos-x64]" >&2; exit 2 ;;
 esac
 URL="https://github.com/microsoft/onnxruntime/releases/download/v$VERSION/$NAME.$EXT"
 

@@ -104,6 +104,19 @@ fn export_one(source: &ExportSource, dest_dir: &Path, report: &mut ExportReport)
     // bytes under a .jpg name. So does a Seattle FilmWorks SFW, found by
     // content since it is often named .jpg.
     let ext = crate::thumbnails::ext_of(&name).to_owned();
+    // A video is copied as it is: there is no render for it, and the GPS
+    // path below would read the whole file into memory.
+    if crate::video::is_video_ext(&ext) {
+        let dest = unique_dest_path(dest_dir, &name);
+        match std::fs::copy(&source.path, &dest) {
+            Ok(_) => report.copied += 1,
+            Err(e) => {
+                eprintln!("[export] cannot copy {} -> {}: {e}", source.path.display(), dest.display());
+                report.failed += 1;
+            }
+        }
+        return;
+    }
     if source.edits.is_empty()
         && !crate::raw_preview::is_raw_ext(&ext)
         && !crate::heic::is_heic_ext(&ext)

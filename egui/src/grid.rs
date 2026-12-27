@@ -618,7 +618,7 @@ impl Grid {
                                     background_clicked = true;
                                 }
                                 painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, month_title(year, month), egui::FontId::proportional(14.0), TEXT);
-                                painter.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, count_label(lib.group_len(group)), egui::FontId::proportional(12.0), TEXT_DIM);
+                                painter.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, count_label(lib.group_len(group), lib.group_videos(group)), egui::FontId::proportional(12.0), TEXT_DIM);
                                 continue;
                             }
                             Some(GroupKey::Folder(id) | GroupKey::Undated(id)) => id,
@@ -661,7 +661,7 @@ impl Grid {
                             tail += 8.0 + galley.size().x;
                         }
                         let left_end = tail;
-                        let count = count_label(lib.group_len(group));
+                        let count = count_label(lib.group_len(group), lib.group_videos(group));
                         let counts = painter.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, date.map_or(count.clone(), |d| format!("{d}    {count}")), egui::FontId::proportional(12.0), TEXT_DIM);
                         // The description sits between the name and the count.
                         let desc = Rect::from_min_max(egui::pos2(left_end + 16.0, rect.top() + 3.0), egui::pos2(counts.left() - 16.0, rect.bottom() - 3.0));
@@ -718,8 +718,8 @@ impl Grid {
                             paint_clipped(&painter, &day_title(year, month, days[d].day), egui::FontId::proportional(12.0), colour, egui::pos2(left, rect.center().y), width, false);
                             // The line spans the day's photos, which is what tells days on one row apart.
                             painter.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, BORDER));
-                            let count = photos.len();
-                            if resp.on_hover_text(format!("Select {}", count_label(count))).clicked() {
+                            let videos = photos.clone().filter_map(|at| lib.group_photo(group, at)).filter(|f| f.kind == FileKind::Video).count();
+                            if resp.on_hover_text(format!("Select {}", count_label(photos.len(), videos))).clicked() {
                                 day_clicked = Some(photos.filter_map(|at| lib.group_photo(group, at)).filter(|f| selectable(f)).map(|f| f.id).collect());
                             }
                         }
@@ -858,8 +858,8 @@ pub fn page_target(from: f32, height: f32, pages: i32) -> f32 {
     (from + page * pages as f32).max(0.0)
 }
 
-/// Whether a photo can be selected, opened and navigated to: everything but the formats the
-/// scanner lists and cannot decode.
+/// Whether a photo can be selected, navigated to and opened, and gets a thumbnail: everything
+/// but the formats the scanner lists and cannot decode. Videos are selectable.
 pub fn selectable(f: &FileRow) -> bool {
     f.kind != FileKind::Unsupported
 }
@@ -891,6 +891,7 @@ pub fn low_res(f: &FileRow) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn paint_photo(painter: &egui::Painter, wrap: Rect, f: &FileRow, selected: bool, hovered: bool, caption: ThumbCaption, tex: &mut Textures, frame: u64) -> Paint {
     let inner = wrap.shrink(1.0);
+    let video = f.kind == FileKind::Video;
     let state = if !selectable(f) {
         paint_unsupported_cell(painter, wrap, hovered);
         Paint::Drawn
@@ -904,12 +905,25 @@ pub fn paint_photo(painter: &egui::Painter, wrap: Rect, f: &FileRow, selected: b
             // The quick thumbnail is shown at 75% until the real one replaces it.
             let tint = if low_res(f) { Color32::from_white_alpha(191) } else { Color32::WHITE };
             painter.image(t.texture.id(), img, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+            if video {
+                paint_video_play(painter, img);
+            }
             Paint::Drawn
+        } else if video {
+            // No poster frame yet, or none to be had (ffmpeg missing or the file unreadable):
+            // a dark frame with the play glyph still says what the cell is.
+            let frame_rect = Rect::from_center_size(inner.center(), egui::vec2(inner.width(), inner.width() * 9.0 / 16.0));
+            painter.rect_filled(frame_rect, 2.0, Color32::from_gray(0x14));
+            paint_video_play(painter, frame_rect);
+            if tex.failed(f.id) { Paint::Failed } else { Paint::Wanted }
         } else {
             paint_hourglass(painter, inner.center());
             if tex.failed(f.id) { Paint::Failed } else { Paint::Wanted }
         }
     };
+    if let (true, Some(ms)) = (video, f.duration_ms) {
+        paint_video_duration(painter, wrap, ms);
+    }
     let badges = badge_rects(wrap, f.hidden, f.rating > 0, f.lat.is_some());
     if f.hidden {
         paint_thumb_hidden_badge(painter, wrap);
@@ -949,10 +963,17 @@ pub fn toggle_star_ids(lib: &mut Library, ids: &[i64]) {
     lib.set_star(ids, if all_starred { 0 } else { 5 });
 }
 
-/// "1,234 photos" or "1 photo": the header's count (`library-section-count`), with the thousands
-/// separator `toLocaleString` gives in an English locale.
-pub fn count_label(n: usize) -> String {
-    format!("{} photo{}", crate::people::widgets::thousands(n as i64), if n == 1 { "" } else { "s" })
+/// The header's count (`library-section-count`) of `n` items, `videos` of them videos:
+/// "1,234 photos", "1 photo", "68 photos, 5 videos", or "5 videos" when there are no photos.
+/// Thousands separated as `toLocaleString` does in an English locale.
+pub fn count_label(n: usize, videos: usize) -> String {
+    let videos = videos.min(n);
+    let part = |k: usize, one: &str, many: &str| format!("{} {}", crate::people::widgets::thousands(k as i64), if k == 1 { one } else { many });
+    match (n - videos, videos) {
+        (photos, 0) => part(photos, "photo", "photos"),
+        (0, videos) => part(videos, "video", "videos"),
+        (photos, videos) => format!("{}, {}", part(photos, "photo", "photos"), part(videos, "video", "videos")),
+    }
 }
 
 /// "Mar 4, 2009", Picasa's folder date style.
@@ -984,11 +1005,15 @@ mod tests {
 
     #[test]
     fn the_header_count_reads_as_expected() {
-        assert_eq!(count_label(0), "0 photos");
-        assert_eq!(count_label(1), "1 photo");
-        assert_eq!(count_label(999), "999 photos");
-        assert_eq!(count_label(1000), "1,000 photos");
-        assert_eq!(count_label(1234567), "1,234,567 photos");
+        assert_eq!(count_label(0, 0), "0 photos");
+        assert_eq!(count_label(1, 0), "1 photo");
+        assert_eq!(count_label(999, 0), "999 photos");
+        assert_eq!(count_label(1000, 0), "1,000 photos");
+        assert_eq!(count_label(1234567, 0), "1,234,567 photos");
+        assert_eq!(count_label(73, 5), "68 photos, 5 videos");
+        assert_eq!(count_label(2, 1), "1 photo, 1 video");
+        assert_eq!(count_label(5, 5), "5 videos");
+        assert_eq!(count_label(1, 1), "1 video");
     }
 
     use super::page_target;
@@ -1006,6 +1031,7 @@ mod tests {
 
     fn row() -> FileRow {
         FileRow {
+            duration_ms: None,
             id: 1,
             name: "a.jpg".into(),
             mtime: 0,

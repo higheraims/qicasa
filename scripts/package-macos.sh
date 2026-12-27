@@ -5,9 +5,11 @@
 #   scripts/package-macos.sh [--no-build]
 #
 # Needs the face models (fetch-models.sh) and the GeoNames tables
-# (fetch-geonames.sh). ONNX Runtime is linked into the binary on macOS
+# (fetch-geonames.sh). On Apple Silicon ONNX Runtime is linked into the binary
 # (core/Cargo.toml), so the bundle holds only the executable, Info.plist and
-# the icon.
+# the icon. On Intel the bundle also carries Microsoft's ONNX Runtime 1.23.2
+# in Contents/Frameworks (fetch-onnxruntime.sh), which needs macOS 13.4, so
+# that build asks for 13.4 where the Apple Silicon one asks for 11.0.
 #
 # The app is signed ad hoc, not with a Developer ID, and is not notarized. A
 # copy downloaded through a browser is quarantined and Gatekeeper refuses to
@@ -26,12 +28,16 @@ version="$(field "$root/Cargo.toml" workspace.package version)"
 [[ -n "$version" ]] || { echo "cannot read the version from Cargo.toml" >&2; exit 1; }
 
 case "$(uname -m)" in
-  arm64) arch=arm64 ;;
-  x86_64) arch=x64 ;;
+  arm64) arch=arm64; min_os=11.0 ;;
+  x86_64) arch=x64; min_os=13.4 ;;
   *) echo "unknown architecture $(uname -m)" >&2; exit 1 ;;
 esac
 
 [[ -f "$root/core/data/cities1000.txt" ]] || { echo "no GeoNames tables: run scripts/fetch-geonames.sh" >&2; exit 1; }
+ort="$root/third_party/onnxruntime/libonnxruntime.dylib"
+if [[ "$arch" == x64 && ! -f "$ort" ]]; then
+  echo "no $ort: run scripts/fetch-onnxruntime.sh" >&2; exit 1
+fi
 
 if [[ "$build" == 1 ]]; then
   (cd "$root" && cargo build --release --locked -p qicasa)
@@ -45,6 +51,13 @@ app="$work/qicasa.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$bin" "$app/Contents/MacOS/qicasa"
 strip -x "$app/Contents/MacOS/qicasa"
+if [[ "$arch" == x64 ]]; then
+  # faces/engine.rs looks for it here, beside MacOS/.
+  mkdir "$app/Contents/Frameworks"
+  install -m 755 "$ort" "$app/Contents/Frameworks/"
+  codesign --force --sign - "$app/Contents/Frameworks/libonnxruntime.dylib"
+  echo "Bundled ONNX Runtime $(cat "$root/third_party/onnxruntime/VERSION")"
+fi
 
 # The icon set iconutil wants: 16 to 512 points, each at 1x and 2x, scaled down
 # from the 512 px icon (so 512@2x is the 512 px image, not upscaled).
@@ -70,7 +83,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>LSMinimumSystemVersion</key><string>$min_os</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -78,7 +91,7 @@ cat >"$app/Contents/Info.plist" <<EOF
 EOF
 
 # Apple Silicon will not run an unsigned arm64 binary; an ad hoc signature is
-# enough for that.
+# enough for that. Signing the bundle needs the dylib signed first (above).
 codesign --force --sign - "$app"
 
 mkdir -p "$root/dist"

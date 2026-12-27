@@ -1,7 +1,7 @@
 //! Application state: what `open` loads at startup and what `resume` starts.
 //!
-//! `open` only reads: the library DB, album JSON, ignore rules, faces and
-//! places settings. `resume` starts the background work for every known root
+//! `open` only reads: the library DB, album JSON, ignore rules, faces,
+//! places and video settings. `resume` starts the background work for every known root
 //! (rescan, watcher, face pass). The split lets a UI hold the state before
 //! any event fires.
 
@@ -13,7 +13,7 @@ use crate::db::{self, Db};
 use crate::faces::{self, pass::FacesState};
 use crate::scanner::{self, IngestQueue, ScanEmitter};
 use crate::watcher::{self, RootWatcher};
-use crate::{albums, places, rfc3339_to_ms, scan_rules};
+use crate::{albums, places, rfc3339_to_ms, scan_rules, video};
 
 /// Global app state. The egui app manages one; any other UI builds its own
 /// the same way, with `open` then `resume`.
@@ -64,6 +64,10 @@ pub struct AppState {
     /// Places settings, `<app_data_dir>/places.json`.
     pub places: Mutex<places::PlacesConfig>,
     pub places_config_path: PathBuf,
+    /// Video settings, `<app_data_dir>/videos.json`. `include_videos` is
+    /// mirrored into `video::set_included`, which is what the scanner reads.
+    pub videos: Mutex<video::VideoConfig>,
+    pub videos_config_path: PathBuf,
     /// Exclusive lock on `<data_dir>/qicasa.lock`, held for the life of the
     /// state so a second process (another window, or another UI) cannot open
     /// and write the same library. Released when dropped.
@@ -209,6 +213,17 @@ impl AppState {
         faces::suggest::set_suggest_threshold(faces_config.suggest_threshold);
         faces_state.set_enabled(faces_config.enabled);
 
+        // Video settings: missing or corrupt means the defaults, videos off.
+        let videos_config_path = data_dir.join("videos.json");
+        let videos_config = match video::load_config(&videos_config_path) {
+            Ok(c) => c.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("[videos] config load error, using defaults: {e}");
+                video::VideoConfig::default()
+            }
+        };
+        video::set_included(videos_config.include_videos);
+
         let immich_config_path = data_dir.join("immich.json");
 
         Ok(AppState {
@@ -226,6 +241,8 @@ impl AppState {
             tune_previews: Mutex::new(HashMap::new()),
             places: Mutex::new(places_config),
             places_config_path,
+            videos: Mutex::new(videos_config),
+            videos_config_path,
             _lock: lock,
         })
     }

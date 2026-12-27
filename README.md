@@ -43,8 +43,30 @@ quick edits, and albums.
 - **Immich sync.** Sync albums to an Immich server. Credentials are stored in
   the system keyring.
 - **Formats.** JPEG, HEIC/HEIF and RAW previews.
+- **Videos (optional).** Turn on Settings > Videos > Include videos and .mp4,
+  .mov, .avi, .mkv and .m4v files show in the grid with a play symbol and
+  their length, sort by the date they were recorded, and play with sound in
+  the viewer and in slideshows. Off by default; while off, qicasa does not
+  read video files at all. Needs ffmpeg, see below.
 - **Picasa import.** Reads existing Picasa data, so your albums and face tags are
   not lost.
+
+## Videos and ffmpeg
+
+qicasa uses the `ffmpeg` and `ffprobe` programs for videos. They are not
+bundled; install them yourself and make sure they are on your `PATH`:
+
+- Fedora: `sudo dnf install ffmpeg-free`, or `ffmpeg` from RPM Fusion for
+  wider codec support
+- Debian/Ubuntu: `sudo apt install ffmpeg`
+- macOS: `brew install ffmpeg`. qicasa also looks in Homebrew's and
+  MacPorts' folders, which an app started from Finder does not have on its
+  `PATH`
+- Windows: `winget install Gyan.FFmpeg`
+
+Settings > Videos shows whether they were found and whether your build
+decodes H.264 and HEVC, the formats phones record in. To use a copy that is
+not on `PATH`, set `QICASA_FFMPEG` and `QICASA_FFPROBE` to their full paths.
 
 ## Status
 

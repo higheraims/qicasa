@@ -7,6 +7,7 @@ pub mod export;
 pub mod faces;
 pub mod immich;
 pub mod serve;
+pub mod videos;
 
 /// Shared test fixture: a small solid-colour JPEG.
 #[cfg(test)]

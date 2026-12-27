@@ -1093,6 +1093,9 @@ impl App {
                 if out.places_changed {
                     self.places.config_changed();
                 }
+                if out.rescan_all {
+                    self.ops.rescan(self.lib.roots.iter().filter(|r| r.online).map(|r| r.id).collect());
+                }
                 if out.close {
                     // The only place the server URL can change: list its albums again.
                     self.immich.refresh();
@@ -1429,6 +1432,7 @@ fn root_of<'a>(roots: &'a [RootRow], path: &str) -> Option<&'a RootRow> {
 fn with_rows(base: &MenuCtx, rows: &[&FileRow], anchor: Option<&FileRow>) -> MenuCtx {
     MenuCtx {
         anchor_hidden: anchor.is_some_and(|r| r.hidden),
+        videos: rows.iter().filter(|r| r.kind == qicasa_core::types::FileKind::Video).count(),
         copy_source: rows.len() == 1 && rows[0].edit_digest.is_some(),
         targets: rows.len(),
         all_starred: !rows.is_empty() && rows.iter().all(|r| r.rating > 0),

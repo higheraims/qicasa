@@ -632,14 +632,11 @@ impl ImmichClient {
 // recipe to recognize external-library assets, given a local-root to
 // server-root mapping.
 
-/// SHA-1 hex digest of a file already on disk -- used only for the rare
-/// destination-folder name collision (an unrelated file already sits at the
-/// asset's natural name), not for the DB dedup path.
+/// Content hash of a file already on disk (`crate::file_hash`) -- used only
+/// for the rare destination-folder name collision (an unrelated file already
+/// sits at the asset's natural name), not for the DB dedup path.
 fn hash_file(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    let mut hasher = Sha1::new();
-    hasher.update(&bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    crate::file_hash(path)
 }
 
 /// Resolve `dest` to a canonical path and find which of `roots` contains
@@ -729,6 +726,10 @@ pub struct ImmichImportFailure {
 pub struct ImmichImportReport {
     pub imported: usize,
     pub skipped: usize,
+    /// Video assets not downloaded because the Immich video import
+    /// preference is off.
+    #[serde(default)]
+    pub videos_left_out: usize,
     pub failed: Vec<ImmichImportFailure>,
 }
 
@@ -769,6 +770,16 @@ async fn import_one(
     // partial file as a real photo.
     let tmp_path = dest_dir.join(format!(".immich-import-{}.tmp", item.asset_id));
     let downloaded_hash = match client.fetch_original(&item.asset_id, &tmp_path).await {
+        // A video is keyed by its partial hash (`video::partial_hash`), the
+        // one the scanner will give it once it is renamed into place.
+        Ok(_) if crate::video::is_video_name(&item.original_file_name) => match crate::video::partial_hash(&tmp_path) {
+            Ok(hash) => hash,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                report.failed.push(ImmichImportFailure { file_name: item.original_file_name.clone(), error: format!("hashing the download: {e}") });
+                return;
+            }
+        },
         Ok(hash) => hash,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);

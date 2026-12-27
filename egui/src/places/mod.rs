@@ -745,6 +745,7 @@ mod tests {
 
     fn row(id: i64, at: Option<(f64, f64)>, source: Option<&str>) -> FileRow {
         FileRow {
+            duration_ms: None,
             id,
             name: format!("{id}.jpg"),
             mtime: 0,
@@ -771,7 +772,7 @@ mod tests {
     fn section(id: i64, files: Option<Vec<FileRow>>) -> Section {
         let n = files.as_ref().map_or(0, Vec::len) as i64;
         Section {
-            row: SectionRow { folder_id: id, path: format!("/p/{id}"), count: n, display_name: None, date: None, recent: None, description: None, hidden: false },
+            row: SectionRow { folder_id: id, path: format!("/p/{id}"), count: n, display_name: None, date: None, recent: None, description: None, hidden: false, videos: 0 },
             files,
             parent: None,
         }

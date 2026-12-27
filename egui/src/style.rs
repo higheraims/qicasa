@@ -280,6 +280,38 @@ pub fn paint_hourglass(painter: &egui::Painter, centre: egui::Pos2) {
     painter.add(egui::Shape::convex_polygon(vec![egui::pos2(centre.x - 3.5, b - 0.8), egui::pos2(centre.x + 3.5, b - 0.8), egui::pos2(centre.x, b - 6.0)], colour, Stroke::NONE));
 }
 
+/// The play glyph over a video's thumbnail: a dark disc with a white
+/// triangle, centred on the picture and sized to it so it reads at every
+/// thumbnail size.
+pub fn paint_video_play(painter: &egui::Painter, picture: egui::Rect) {
+    let d = (picture.width().min(picture.height()) * 0.3).clamp(18.0, 48.0);
+    let c = picture.center();
+    painter.circle(c, d / 2.0, Color32::from_black_alpha(150), Stroke::new(1.5, Color32::from_white_alpha(220)));
+    // The triangle's centroid sits a little right of the disc's centre, so it looks centred.
+    let (w, h) = (d * 0.36, d * 0.42);
+    let left = c.x - w * 0.38;
+    let points = vec![egui::pos2(left, c.y - h / 2.0), egui::pos2(left + w, c.y), egui::pos2(left, c.y + h / 2.0)];
+    painter.add(egui::Shape::convex_polygon(points, Color32::WHITE, Stroke::NONE));
+}
+
+/// A video's length in the bottom left corner of its cell: "0:42", "12:05",
+/// "1:02:03", white on a dark pill.
+pub fn paint_video_duration(painter: &egui::Painter, wrap: egui::Rect, ms: i64) {
+    let font = egui::FontId::proportional(11.0);
+    let galley = painter.layout_no_wrap(format_duration(ms), font, Color32::WHITE);
+    let pill = egui::Rect::from_min_size(egui::pos2(wrap.left() + 4.0, wrap.bottom() - 4.0 - galley.size().y - 2.0), galley.size() + egui::vec2(8.0, 2.0));
+    painter.rect_filled(pill, 3.0, Color32::from_black_alpha(170));
+    painter.galley(pill.min + egui::vec2(4.0, 1.0), galley, Color32::WHITE);
+}
+
+/// "m:ss", or "h:mm:ss" from an hour up. Rounded to the nearest second, so a
+/// 400 ms clip says "0:00" rather than nothing.
+pub fn format_duration(ms: i64) -> String {
+    let s = (ms.max(0) + 500) / 1000;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
 /// How big the location pin badge is, and where the three corner badges of a cell sit.
 const LOCATION_PIN: f32 = 12.0;
 const STAR_BADGE: f32 = 13.0;
@@ -340,6 +372,16 @@ pub fn paint_thumb_location_badge(painter: &egui::Painter, rect: egui::Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_durations_read_as_a_clock() {
+        assert_eq!(format_duration(0), "0:00");
+        assert_eq!(format_duration(400), "0:00");
+        assert_eq!(format_duration(42_499), "0:42");
+        assert_eq!(format_duration(42_500), "0:43");
+        assert_eq!(format_duration(725_000), "12:05");
+        assert_eq!(format_duration(3_723_000), "1:02:03");
+    }
 
     #[test]
     fn hint_and_weak_text_are_the_muted_colour_not_the_body_colour() {

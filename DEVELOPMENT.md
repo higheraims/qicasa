@@ -9,11 +9,13 @@ How to set up a machine to build and run qicasa from source.
   `cargo` gives mismatched versions on `PATH`.
 - A C/C++ toolchain plus `cmake` and `nasm`: the `turbojpeg` crate builds
   libjpeg-turbo from source
-- Linux: `dbus` headers for the keyring crate and the file picker, and
-  `fontconfig` headers for system fonts
+- Linux: `dbus` headers for the keyring crate and the file picker,
+  `fontconfig` headers for system fonts, and ALSA headers for video sound
+  (the `cpal` crate)
 - macOS: the Xcode command line tools and `cmake` (Homebrew). `nasm` is not
   needed on Apple Silicon, where libjpeg-turbo uses NEON instead. The release
-  workflow builds on Apple Silicon; nobody has run the app on a Mac yet
+  workflow builds on Apple Silicon and on Intel; nobody has run the app on a
+  Mac yet
 - Windows: the app is developed on Linux; Windows builds come from the release
   workflow
 
@@ -21,14 +23,14 @@ Fedora:
 
 ```bash
 sudo dnf install cargo rust gcc-c++ cmake nasm \
-  dbus-devel fontconfig-devel
+  dbus-devel fontconfig-devel alsa-lib-devel
 ```
 
 Debian/Ubuntu:
 
 ```bash
 sudo apt install build-essential cmake nasm pkg-config \
-  libdbus-1-dev libfontconfig1-dev
+  libdbus-1-dev libfontconfig1-dev libasound2-dev
 ```
 
 (Install Rust from rustup on Debian/Ubuntu; the distro version is often too
@@ -40,8 +42,8 @@ old.)
 # Download the two ONNX face models into core/models/
 ./scripts/fetch-models.sh
 
-# Download Microsoft's official ONNX Runtime library (Linux and Windows) into
-# third_party/onnxruntime/
+# Download Microsoft's official ONNX Runtime library (Linux, Windows and Intel
+# Macs) into third_party/onnxruntime/
 ./scripts/fetch-onnxruntime.sh
 
 # Optional for a dev build, required for one you hand to anyone: the GeoNames
@@ -104,9 +106,12 @@ existing build). It writes a zip and a setup exe to `dist\`.
 
 On a Mac, `scripts/package-macos.sh` builds `qicasa.app` and zips it into
 `dist/qicasa-<version>-macos-<arch>.zip` (`--no-build` reuses the existing
-release build). It needs the models and GeoNames tables; ONNX Runtime is
-linked into the binary on macOS, so `fetch-onnxruntime.sh` is not needed. The
-app is signed ad hoc and not notarized, so a downloaded copy needs
+release build). It needs the models and GeoNames tables. On Apple Silicon
+ONNX Runtime is linked into the binary, so `fetch-onnxruntime.sh` is not
+needed. On Intel it is not: Microsoft's last Intel Mac build of ONNX Runtime is
+1.23.2, so `fetch-onnxruntime.sh` downloads that one, the app loads it at run
+time from `Contents/Frameworks/`, and the Intel app needs macOS 13.4 or later.
+The app is signed ad hoc and not notarized, so a downloaded copy needs
 `xattr -dr com.apple.quarantine qicasa.app` before macOS will open it.
 
 ## Linux packages
@@ -117,8 +122,8 @@ existing release build). Build each package on the release it is for: the
 binary needs that release's glibc or newer. It needs `rpm-build` or
 `dpkg-deb`, and the models, GeoNames tables and ONNX Runtime fetched as
 above. On a `v*` tag, `.github/workflows/release.yml` builds the Windows zip and
-installer, the Fedora 44 and 45 rpms, the Ubuntu 24.04 deb and the macOS app
-for Apple Silicon.
+installer, the Fedora 44 and 45 rpms, the Ubuntu 24.04 deb and the macOS apps
+for Apple Silicon and Intel.
 
 ## Releases
 
@@ -155,6 +160,7 @@ package clippy separately (Fedora: `sudo dnf install clippy`).
 |---|---|
 | `failed to run 'cargo metadata' ... No such file or directory` | `cargo` isn't installed or isn't on `PATH`. Fedora's `rust` package doesn't include it; install `cargo` too. |
 | `turbojpeg-sys`: `failed to find tool "c++"` | Install a C++ compiler (`gcc-c++` / `build-essential`), plus `cmake` and `nasm`. |
+| `alsa-sys`: the system library `alsa` was not found | Install the ALSA headers (`alsa-lib-devel` / `libasound2-dev`). |
 | `build.rs` panics: `missing models/face_detection_yunet_2023mar.onnx` | Run `./scripts/fetch-models.sh`. |
 | `face engine` error: `no .../third_party/onnxruntime/...` | Run `./scripts/fetch-onnxruntime.sh`. |
 

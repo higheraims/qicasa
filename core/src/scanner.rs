@@ -135,11 +135,6 @@ const SUPPORTED_EXTS: &[&str] = &[
     "sfw",
 ];
 
-/// Extensions classified as Unsupported (kind=1) — indexed but not decoded.
-const UNSUPPORTED_EXTS: &[&str] = &[
-    "mp4", "mov", "avi", "mkv", "m4v",
-];
-
 // ── IngestQueue — shared prioritizable work queue ────────────────────────────
 
 /// Shared ingest work queue that workers drain and the caller can reprioritize.
@@ -252,13 +247,20 @@ impl IngestQueue {
 
 // ── Extension classification ──────────────────────────────────────────────────
 
+/// The kind of a file by its name, or `None` to leave it out of the library.
+/// Video files count only while the user has videos turned on
+/// (`video::included`); otherwise they get no row and are never opened.
 pub fn classify_extension(name: &str) -> Option<FileKind> {
+    classify_extension_with(name, crate::video::included())
+}
+
+fn classify_extension_with(name: &str, include_videos: bool) -> Option<FileKind> {
     let ext = name.rsplit('.').next()?.to_ascii_lowercase();
     if SUPPORTED_EXTS.contains(&ext.as_str()) {
         return Some(FileKind::SupportedImage);
     }
-    if UNSUPPORTED_EXTS.contains(&ext.as_str()) {
-        return Some(FileKind::Unsupported);
+    if include_videos && crate::video::is_video_ext(&ext) {
+        return Some(FileKind::Video);
     }
     None // non-media, skip
 }
@@ -1078,21 +1080,24 @@ fn ingest_worker<E: ScanEmitter>(
     while let Some(candidate) = queue.pop() {
         let file_path = PathBuf::from(&candidate.folder_path).join(&candidate.name);
 
-        // Read file bytes once.
-        let bytes = match std::fs::read(&file_path) {
-            Ok(b) => b,
+        // Read an image once, for its hash, EXIF and thumbnail. Any other
+        // kind is hashed from the path and its bytes are never loaded: a
+        // video can be several GB.
+        let read = if candidate.kind == FileKind::SupportedImage {
+            std::fs::read(&file_path).map(|bytes| {
+                let hash = format!("{:x}", Sha1::digest(&bytes));
+                (bytes, hash)
+            })
+        } else {
+            crate::file_hash(&file_path).map(|hash| (Vec::new(), hash))
+        };
+        let (bytes, hash) = match read {
+            Ok(r) => r,
             Err(e) => {
                 eprintln!("[ingest] cannot read {}: {e}", file_path.display());
                 bump_done(&done_counter, &emitter, root_id, total, &mut last_emit);
                 continue;
             }
-        };
-
-        // SHA-1 (full file).
-        let hash = {
-            let mut hasher = Sha1::new();
-            hasher.update(&bytes);
-            format!("{:x}", hasher.finalize())
         };
 
         // Rename detection: only run for candidates in folders that had rows deleted
@@ -1126,26 +1131,32 @@ fn ingest_worker<E: ScanEmitter>(
             }
         }
 
-        // EXIF parsing (only for supported images).
+        // EXIF parsing (only for supported images); a video's date, size and
+        // location come from ffprobe instead.
         let ext = thumbnails::ext_of(&candidate.name);
-        let meta = if candidate.kind == FileKind::SupportedImage {
-            exif_meta_for(&bytes, ext)
-        } else {
-            ExifMeta::default()
+        let mut duration_ms = None;
+        let meta = match candidate.kind {
+            FileKind::SupportedImage => exif_meta_for(&bytes, ext),
+            FileKind::Video => {
+                let probe = probe_video(&file_path, &hash);
+                duration_ms = probe.duration_ms;
+                ExifMeta { taken_at: probe.taken_at, width: probe.width, height: probe.height, gps: probe.gps, ..ExifMeta::default() }
+            }
+            FileKind::Unsupported => ExifMeta::default(),
         };
         let (taken_at, orientation, width, height) = (meta.taken_at, meta.orientation, meta.width, meta.height);
         let (lat, lon) = meta.gps.map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None));
         let keywords = meta.keywords;
 
-        // Thumbnail generation (only for supported images).
-        let thumb_state = if candidate.kind == FileKind::SupportedImage {
-            generate_thumbnail(&bytes, ext, &hash, orientation, &cache_dir, candidate.id)
-        } else {
-            ThumbState::None
+        let thumb_state = match candidate.kind {
+            FileKind::SupportedImage => generate_thumbnail(&bytes, ext, &hash, orientation, &cache_dir, candidate.id),
+            FileKind::Video => generate_video_thumbnail(&file_path, &hash, duration_ms, &cache_dir),
+            FileKind::Unsupported => ThumbState::None,
         };
 
         // Write ingest result to DB.
         let ingest = FileIngest {
+            duration_ms,
             id: candidate.id,
             hash: hash.clone(),
             taken_at,
@@ -1449,6 +1460,60 @@ fn image_dims(bytes: &[u8]) -> (Option<i64>, Option<i64>) {
     }
 }
 
+// ── Video ─────────────────────────────────────────────────────────────────────
+
+/// Videos ffmpeg or ffprobe could not read this session, by hash. The grid
+/// asks again for every cell near the screen that has no thumbnail, and each
+/// attempt would start the programs again.
+static VIDEO_FAILED: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// ffprobe's facts about a video, or none when it cannot be probed (ffprobe
+/// missing, or a file it cannot read). A missing ffprobe is reported once.
+fn probe_video(path: &Path, hash: &str) -> crate::video::Probe {
+    if VIDEO_FAILED.lock().unwrap().contains(hash) {
+        return crate::video::Probe::default();
+    }
+    match crate::video::probe(path) {
+        Ok(p) => p,
+        Err(crate::video::ToolError::Missing(name)) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| eprintln!("[video] {name} not found: videos get no date, size or length"));
+            crate::video::Probe::default()
+        }
+        Err(e) => {
+            eprintln!("[video] probe failed for {}: {e}", path.display());
+            VIDEO_FAILED.lock().unwrap().insert(hash.to_owned());
+            crate::video::Probe::default()
+        }
+    }
+}
+
+/// Write a video's poster frame as its grid thumbnail, at the same
+/// content-addressed path a photo's goes to. A failure goes into
+/// `VIDEO_FAILED` for the rest of the session.
+fn generate_video_thumbnail(path: &Path, hash: &str, duration_ms: Option<i64>, cache_dir: &Path) -> ThumbState {
+    let cache_path = thumbnails::cache_path(cache_dir, hash, THUMB_SIZE);
+    if cache_path.exists() {
+        return ThumbState::Generated;
+    }
+    if VIDEO_FAILED.lock().unwrap().contains(hash) {
+        return ThumbState::None;
+    }
+    let frame = crate::video::poster(path, crate::video::poster_time_ms(duration_ms), QUALITY_MIN_EDGE);
+    let written = frame.map_err(|e| e.to_string()).and_then(|img| {
+        let jpeg = thumbnails::encode_thumbnail(&img, THUMB_SIZE).map_err(|e| e.to_string())?;
+        thumbnails::write_cache(&cache_path, &jpeg).map_err(|e| e.to_string())
+    });
+    match written {
+        Ok(()) => ThumbState::Generated,
+        Err(e) => {
+            eprintln!("[video] no poster frame for {}: {e}", path.display());
+            VIDEO_FAILED.lock().unwrap().insert(hash.to_owned());
+            ThumbState::None
+        }
+    }
+}
+
 // ── Thumbnail generation (quality pass) ──────────────────────────────────────
 
 /// Generate a quality thumbnail for `bytes`.  Uses turbojpeg with DCT scaling
@@ -1610,6 +1675,18 @@ pub fn ensure_view_thumb(db: &Db, file_id: i64, cache_dir: &Path) -> Result<(), 
         return Err(ViewThumbError::Missing);
     }
 
+    // A video has no view image yet. Its hash comes from its two ends, so
+    // the whole file is never read here.
+    if crate::video::is_video_name(&meta.name) {
+        if meta.hash.is_none() {
+            let hash = crate::file_hash(&file_path)
+                .map_err(|e| ViewThumbError::Other(format!("cannot read {}: {e}", file_path.display())))?;
+            db.set_file_hash(file_id, hash)
+                .map_err(|e| ViewThumbError::Other(format!("DB error persisting hash: {e}")))?;
+        }
+        return Err(ViewThumbError::Other(format!("{} is a video", meta.name)));
+    }
+
     // ── Step 2: ensure hash exists ────────────────────────────────────────────
     let hash = if let Some(h) = meta.hash {
         h
@@ -1649,8 +1726,6 @@ pub fn ensure_view_thumb(db: &Db, file_id: i64, cache_dir: &Path) -> Result<(), 
 /// `ensure_view_thumb` keeps its own copy of the hashing step because it reads
 /// the bytes once for both the hash and the thumbnail.
 pub fn ensure_hash(db: &Db, file_id: i64) -> Result<String, ViewThumbError> {
-    use sha1::{Digest, Sha1};
-
     let meta = db
         .get_file_meta_for_write(file_id)
         .map_err(|e| ViewThumbError::Other(format!("DB error: {e}")))?
@@ -1662,11 +1737,8 @@ pub fn ensure_hash(db: &Db, file_id: i64) -> Result<String, ViewThumbError> {
     if let Ok(false) = file_path.try_exists() {
         return Err(ViewThumbError::Missing);
     }
-    let bytes = std::fs::read(&file_path)
+    let hash = crate::file_hash(&file_path)
         .map_err(|e| ViewThumbError::Other(format!("cannot read {}: {e}", file_path.display())))?;
-    let mut hasher = Sha1::new();
-    hasher.update(&bytes);
-    let hash = format!("{:x}", hasher.finalize());
     db.set_file_hash(file_id, hash.clone())
         .map_err(|e| ViewThumbError::Other(format!("DB error persisting hash: {e}")))?;
     Ok(hash)
@@ -2090,8 +2162,15 @@ mod tests {
     #[test]
     fn classify_extension_unsupported() {
         assert_eq!(classify_extension("iphone.heic"), Some(FileKind::SupportedImage));
-        assert_eq!(classify_extension("video.mp4"), Some(FileKind::Unsupported));
-        assert_eq!(classify_extension("video.MOV"), Some(FileKind::Unsupported));
+        assert_eq!(classify_extension_with("video.mp4", true), Some(FileKind::Video));
+        assert_eq!(classify_extension_with("video.MOV", true), Some(FileKind::Video));
+    }
+
+    #[test]
+    fn classify_extension_skips_videos_unless_included() {
+        assert_eq!(classify_extension_with("video.mp4", false), None);
+        assert_eq!(classify_extension_with("video.MKV", false), None);
+        assert_eq!(classify_extension_with("photo.jpg", false), Some(FileKind::SupportedImage));
     }
 
     #[test]
@@ -2549,6 +2628,7 @@ mod tests {
         }]).unwrap();
         // Mark as Generated so it is clearly "already processed".
         db.update_file_ingest(crate::types::FileIngest {
+            duration_ms: None,
             keywords: Vec::new(),
             id: ids_b[0],
             hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),

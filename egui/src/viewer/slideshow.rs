@@ -82,6 +82,11 @@ impl Slideshow {
         }
     }
 
+    /// Drop the countdown: the photo on screen is a video, which sets its own time.
+    pub fn clear_deadline(&mut self) {
+        self.deadline = None;
+    }
+
     pub fn set_interval(&mut self, seconds: u32) {
         self.interval = clamp_interval(i64::from(seconds));
         INTERVAL.store(self.interval, Ordering::Relaxed);
@@ -181,8 +186,21 @@ impl Viewer {
             show.pointer_moved(now);
         }
         let mut wake = show.tick_bar(now);
-        let ready = self.shown.as_ref().is_some_and(|s| s.id == self.row.id);
-        let (advance, until) = show.tick_timer(now, self.row.id, ready, self.ids.len());
+        let (advance, until) = match self.video.as_mut() {
+            // A video plays while the show plays, and the show moves on when it ends. One that
+            // cannot play gets the display time like a photo.
+            Some(player) if player.error().is_none() => {
+                if player.is_playing() != show.playing && !player.ended() {
+                    player.set_playing(show.playing);
+                }
+                show.clear_deadline();
+                (show.playing && player.ended() && self.ids.len() > 1, None)
+            }
+            video => {
+                let ready = video.is_some() || self.shown.as_ref().is_some_and(|s| s.id == self.row.id);
+                show.tick_timer(now, self.row.id, ready, self.ids.len())
+            }
+        };
         wake = [wake, until].into_iter().flatten().min();
         if advance {
             let to = next_wrapping(self.index, self.ids.len());
@@ -211,6 +229,7 @@ impl Viewer {
         let mut act = Act::None;
         if opacity > 0.01 {
             let writable = self.current_error().is_none();
+            let rotatable = writable && self.video.is_none();
             let starred = self.row.rating > 0;
             let has_caption = self.row.caption.as_deref().is_some_and(|c| !c.is_empty());
             let at = Pos2::new(area.center().x, area.bottom() - 20.0);
@@ -222,7 +241,7 @@ impl Viewer {
                     // controls before the Play disc would be centred higher than those after.
                     let size = Vec2::new(ui.available_size_before_wrap().x, BAR_H);
                     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        act = bar(ui, Bar { playing, starred, captions, has_caption, interval, writable });
+                        act = bar(ui, Bar { playing, starred, captions, has_caption, interval, writable, rotatable });
                     });
                 });
             });
@@ -289,6 +308,8 @@ struct Bar {
     has_caption: bool,
     interval: u32,
     writable: bool,
+    /// Not for a video, which takes no rotation.
+    rotatable: bool,
 }
 
 const WHITE: Color32 = Color32::WHITE;
@@ -318,10 +339,10 @@ fn bar(ui: &mut egui::Ui, b: Bar) -> Act {
         p.text(r.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(18.0), c);
     };
     ui.spacing_mut().item_spacing.x = 2.0;
-    if tool(ui, Vec2::new(36.0, 32.0), b.writable, "Rotate counter-clockwise (Ctrl+Shift+R)", glyph("\u{27f2}")) {
+    if tool(ui, Vec2::new(36.0, 32.0), b.rotatable, "Rotate counter-clockwise (Ctrl+Shift+R)", glyph("\u{27f2}")) {
         act = Act::Rotate(3);
     }
-    if tool(ui, Vec2::new(36.0, 32.0), b.writable, "Rotate clockwise (Ctrl+R)", glyph("\u{27f3}")) {
+    if tool(ui, Vec2::new(36.0, 32.0), b.rotatable, "Rotate clockwise (Ctrl+R)", glyph("\u{27f3}")) {
         act = Act::Rotate(1);
     }
     ui.spacing_mut().item_spacing.x = 10.0;

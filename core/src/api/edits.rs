@@ -665,6 +665,12 @@ fn write_edit_and_rerender<E: ScanEmitter>(
     file_id: i64,
     field: SidecarField,
 ) -> Result<FileRow, String> {
+    // Every edit here is an image edit; a video has no render to apply it to.
+    if let Ok(Some(meta)) = state.db.get_file_meta_for_write(file_id) {
+        if crate::video::is_video_name(&meta.name) {
+            return Err(format!("{} is a video: image edits do not apply", meta.name));
+        }
+    }
     let row = write_sidecar_field(state, &emitter.clone(), file_id, field)?;
 
     if row.edit_digest.is_some() {

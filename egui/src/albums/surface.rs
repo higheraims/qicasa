@@ -650,6 +650,7 @@ mod tests {
 
     fn entry(id: i64) -> Entry {
         let row = qicasa_core::types::FileRow {
+            duration_ms: None,
             id,
             name: format!("{id}.jpg"),
             mtime: 0,

@@ -3,9 +3,10 @@
 //! Runtime is `ort` (ONNX Runtime bindings): an early benchmark showed it
 //! 5-11x faster than the pure-Rust `tract` alternative on both models (YuNet
 //! 12 ms vs 137 ms, SFace 23 ms vs 59 ms, one core), which is worth the
-//! native library `ort` links in (Cargo.toml; on Windows it is loaded at run
-//! time instead, see [`init_runtime`]). Both fp32 models are embedded
-//! via `include_bytes!` so a release binary needs no resource directory.
+//! native library `ort` links in (Cargo.toml; on Windows, Linux and Intel
+//! Macs it is loaded at run time instead, see [`init_runtime`]). Both fp32
+//! models are embedded via `include_bytes!` so a release binary needs no
+//! resource directory.
 //!
 //! [`Engine`] holds two `ort` `Session`s and is not `Sync`; `faces::pass`
 //! creates one per worker thread rather than sharing one, and configures each
@@ -135,20 +136,20 @@ impl Engine {
 
 /// Sets up ONNX Runtime once per process, with its telemetry off.
 ///
-/// On Windows and Linux it is Microsoft's official library, loaded at run time
-/// by full path so no other copy on the system is picked up (see
+/// On Windows, Linux and Intel Macs it is Microsoft's official library, loaded
+/// at run time by full path so no other copy on the system is picked up (see
 /// [`runtime_library`]). The official Windows builds send usage telemetry
 /// through Windows' event tracing unless it is turned off. Elsewhere ONNX
 /// Runtime is linked in and has none, but turning it off costs nothing.
 fn init_runtime() -> Result<(), EngineError> {
     static INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "x86_64")))]
         let builder = {
             let path = runtime_library()?;
             ort::init_from(&path).map_err(|e| format!("cannot load {}: {e}", path.display()))?
         };
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "x86_64"))))]
         let builder = ort::init();
         // `false` only when an environment already exists, which nothing else creates.
         let _ = builder.with_name("qicasa").with_telemetry(false).commit();
@@ -163,6 +164,8 @@ fn init_runtime() -> Result<(), EngineError> {
 const RUNTIME_FILE: &str = "onnxruntime.dll";
 #[cfg(target_os = "linux")]
 const RUNTIME_FILE: &str = "libonnxruntime.so.1";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const RUNTIME_FILE: &str = "libonnxruntime.dylib";
 
 /// Where to load ONNX Runtime from, first match wins:
 /// 1. `ORT_DYLIB_PATH`, the full path (ort's own convention);
@@ -170,8 +173,9 @@ const RUNTIME_FILE: &str = "libonnxruntime.so.1";
 ///    at `third_party/onnxruntime/` for `cargo run` and `cargo test`;
 /// 3. beside the executable, which is where the packages put it. On Linux the
 ///    executable path has symlinks resolved, so a `/usr/bin` link to the real
-///    binary still finds the library beside the binary.
-#[cfg(any(windows, target_os = "linux"))]
+///    binary still finds the library beside the binary. On macOS it is the
+///    app bundle's `Contents/Frameworks/` instead, Apple's place for it.
+#[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "x86_64")))]
 fn runtime_library() -> Result<std::path::PathBuf, String> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     if let Some(path) = var("ORT_DYLIB_PATH") {
@@ -184,9 +188,11 @@ fn runtime_library() -> Result<std::path::PathBuf, String> {
         }
         return Ok(path);
     }
-    Ok(std::env::current_exe()
-        .map_err(|e| format!("cannot find the program folder: {e}"))?
-        .with_file_name(RUNTIME_FILE))
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the program folder: {e}"))?;
+    let dir = exe.parent().ok_or("cannot find the program folder")?;
+    #[cfg(target_os = "macos")]
+    let dir = dir.join("../Frameworks");
+    Ok(dir.join(RUNTIME_FILE))
 }
 
 fn build_session(bytes: &[u8]) -> Result<Session, EngineError> {

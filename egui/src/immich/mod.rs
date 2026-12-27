@@ -115,6 +115,9 @@ pub struct Immich {
 /// `ImportResultLine`: "3 imported, 1 skipped", and ", 2 failed" when any did.
 pub fn result_line(r: &ImmichImportReport) -> String {
     let mut parts = vec![format!("{} imported", r.imported), format!("{} skipped", r.skipped)];
+    if r.videos_left_out > 0 {
+        parts.push(format!("{} {} not imported", r.videos_left_out, if r.videos_left_out == 1 { "video" } else { "videos" }));
+    }
     if !r.failed.is_empty() {
         parts.push(format!("{} failed", r.failed.len()));
     }
@@ -294,6 +297,7 @@ mod tests {
         ImmichImportReport {
             imported,
             skipped,
+            videos_left_out: 0,
             failed: failed.iter().map(|(f, e)| qicasa_core::immich::ImmichImportFailure { file_name: (*f).into(), error: (*e).into() }).collect(),
         }
     }
@@ -305,6 +309,8 @@ mod tests {
         let r = report(1, 0, &[("a.jpg", "boom"), ("b.jpg", "bang")]);
         assert_eq!(result_line(&r), "1 imported, 0 skipped, 2 failed");
         assert_eq!(failures_line(&r).as_deref(), Some("a.jpg: boom; b.jpg: bang"));
+        let r = ImmichImportReport { videos_left_out: 2, ..report(1, 0, &[]) };
+        assert_eq!(result_line(&r), "1 imported, 0 skipped, 2 videos not imported");
     }
 
     #[test]

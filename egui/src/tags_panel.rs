@@ -278,6 +278,7 @@ mod tests {
 
     fn photo(name: &str, tags: &[&str], file_tags: &[&str]) -> FileRow {
         FileRow {
+            duration_ms: None,
             id: 1,
             name: name.to_owned(),
             mtime: 0,

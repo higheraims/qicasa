@@ -408,6 +408,16 @@ impl Library {
         if self.by_date() { self.dates.get(group).map_or(0, |g| g.photos.len()) } else { self.sections.get(group).map_or(0, Section::len) }
     }
 
+    /// How many of the group's `group_len` are videos. A folder's count comes from the
+    /// database, since its rows may not be loaded yet; a month's rows always are.
+    pub fn group_videos(&self, group: usize) -> usize {
+        if self.by_date() {
+            self.group_photos(group).filter(|f| f.kind == qicasa_core::types::FileKind::Video).count()
+        } else {
+            self.sections.get(group).map_or(0, |s| s.row.videos.max(0) as usize)
+        }
+    }
+
     /// How many photos of the group are loaded.
     pub fn group_loaded(&self, group: usize) -> usize {
         if self.by_date() { self.group_len(group) } else { self.sections.get(group).and_then(|s| s.files.as_ref()).map_or(0, Vec::len) }

@@ -6,6 +6,47 @@ next version's entry, and the release workflow copies it to the GitHub release.
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-27
+
+### Added
+- macOS app for Intel Macs, on macOS 13.4 or later (including macOS 26
+  Tahoe). It uses an older ONNX Runtime than the other builds, since newer
+  ones are not made for Intel Macs.
+- Settings > Videos > Include videos. It is off by default, and while it is
+  off qicasa does not list or open video files. Changing it rescans every
+  folder.
+- With Include videos on, a video shows in the grid as a frame from a second
+  into the clip, with a play symbol over it and its length in the corner. Its
+  date, size and map location come from the file, so it sorts with the photos
+  taken alongside it and shows in Places. This needs ffmpeg and ffprobe
+  installed (the README says how); Settings > Videos says whether they were
+  found and whether they decode H.264 and HEVC. Rotate and Paste All
+  Effects are greyed out for videos.
+- Videos play in the viewer, with sound. Space or a click on the picture plays
+  and pauses, the bar along the bottom seeks, and M mutes. The info panel shows
+  a video's date, size and length in place of EXIF, and the edit tools are
+  hidden for it.
+- A slideshow plays each video to its end before moving on, whatever the
+  display time. Pausing the show pauses the video.
+- On macOS, qicasa finds ffmpeg installed with Homebrew or MacPorts even
+  though an app started from Finder does not have those folders on its PATH.
+- Export copies a video unchanged, and a contact sheet shows its frame.
+- Folder and month headers count videos apart from photos, for example
+  "68 photos, 5 videos".
+- Settings > Immich > Import videos, also off by default. An import leaves an
+  album's videos on the server and says how many it left, for example
+  "3 imported, 0 skipped, 2 videos not imported".
+
+### Changed
+- Video files (.mp4, .mov, .avi, .mkv, .m4v) no longer show in the grid as
+  "Unsupported format" cells unless Include videos is on.
+- The first start after updating rebuilds the library index and rescans every
+  folder. Stars, captions, tags, edits and albums are kept.
+- A video's content hash is taken from its size and its first and last MiB,
+  so a large video is never read in full.
+- The Linux .deb package depends on libasound2 (ALSA), and the release
+  builds install the ALSA headers, ready for video sound.
+
 ## 0.2.1 - 2026-12-25
 
 ### Added
